@@ -122,21 +122,14 @@ bool SetSelection(HWND window, ProjectListState& state, int row,
     return true;
 }
 
-int HitTestRow(HWND window, const ProjectListState& state, POINT point,
-               bool* outside = nullptr) {
+int HitTestRow(HWND window, const ProjectListState& state, POINT point) {
     RECT client{};
     GetClientRect(window, &client);
-    const bool in_client = PtInRect(&client, point) != FALSE;
+    if (!PtInRect(&client, point)) return -1;
     const long long content_y =
         static_cast<long long>(point.y) + state.scroll_offset;
-    const bool in_content = content_y >= 0 &&
-        content_y < ContentHeight(state);
-    if (outside) *outside = !in_client || !in_content;
-    if (state.items.empty()) return -1;
-    const int row = static_cast<int>(std::clamp<long long>(
-        content_y / std::max(1, state.item_height), 0,
-        static_cast<long long>(state.items.size() - 1)));
-    return row;
+    if (content_y < 0 || content_y >= ContentHeight(state)) return -1;
+    return static_cast<int>(content_y / state.item_height);
 }
 
 bool ScrollbarVisible(HWND window, const ProjectListState& state) {
@@ -342,9 +335,8 @@ LRESULT HandleListMessage(HWND window, ProjectListState& state,
     }
     case LB_ITEMFROMPOINT: {
         POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-        bool outside{};
-        const int row = HitTestRow(window, state, point, &outside);
-        return MAKELRESULT(row < 0 ? 0xffff : row, outside ? 1 : 0);
+        const int row = HitTestRow(window, state, point);
+        return row < 0 ? MAKELRESULT(0xffff, 1) : MAKELRESULT(row, 0);
     }
     }
     return 0;

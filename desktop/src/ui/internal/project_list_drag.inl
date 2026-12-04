@@ -175,9 +175,8 @@ std::optional<LRESULT> HandleReorderMessage(HWND window, ProjectListState& state
         POINT point{};
         GetCursorPos(&point);
         ScreenToClient(window, &point);
-        bool outside{};
-        HitTestRow(window, state, point, &outside);
-        if (!outside && point.x >= Scale(window, 3) && point.x < Scale(window, 31)) {
+        if (HitTestRow(window, state, point) >= 0 &&
+            point.x >= Scale(window, 3) && point.x < Scale(window, 31)) {
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
             return TRUE;
         }
@@ -186,13 +185,12 @@ std::optional<LRESULT> HandleReorderMessage(HWND window, ProjectListState& state
                          message == WM_LBUTTONUP || message == WM_LBUTTONDBLCLK || message == WM_MOUSEWHEEL)) return 0;
     if (message == WM_LBUTTONDOWN) {
         POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-        bool outside{};
-        const int row = HitTestRow(window, state, point, &outside);
+        const int row = HitTestRow(window, state, point);
         RECT client{};
         GetClientRect(window, &client);
         const bool handle = point.x >= Scale(window, 3) && point.x < Scale(window, 31);
         // Leave the scrollbar's hit strip available for thumb/page dragging.
-        if (!outside && point.x < client.right - Scale(window, 14) && state.reorder_callbacks.begin) {
+        if (row >= 0 && point.x < client.right - Scale(window, 14) && state.reorder_callbacks.begin) {
             int first = 0, last = static_cast<int>(state.items.size()) - 1;
             if (state.reorder_callbacks.begin(row, first, last) && first >= 0 && first <= row && last >= row && last < static_cast<int>(state.items.size())) {
                 ResetReorder(window, state);
@@ -237,10 +235,9 @@ std::optional<LRESULT> HandleReorderMessage(HWND window, ProjectListState& state
             const int candidate = drag.candidate;
             const bool click = !drag.handle;
             const POINT released{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-            bool outside{};
-            const int row = HitTestRow(window, state, released, &outside);
+            const int row = HitTestRow(window, state, released);
             ResetReorder(window, state);
-            if (click && !outside && row == candidate) SetSelection(window, state, candidate, true);
+            if (click && row == candidate) SetSelection(window, state, candidate, true);
             return 0;
         }
         drag.pointer = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
