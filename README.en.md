@@ -7,7 +7,7 @@
 [![Latest release](https://img.shields.io/github/v/release/xwyjh3612/aicli)](https://github.com/xwyjh3612/aicli/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-AiCli organizes command-line AI tools into projects with their own working directories, launch commands, groups, and notes. It runs them in an embedded Windows Terminal control. Pair an Android phone to read live output, send messages, upload images, and switch between projects on your PC.
+AiCli organizes command-line AI tools into projects with their own working directories, launch commands, groups, and notes. It runs them in an embedded Windows Terminal control. Pair an Android phone to read live output, send messages, upload images and files, and switch between projects on your PC.
 
 I wanted to check Codex task progress from my phone while away from the PC, send a quick “continue,” or add another instruction. After looking around without finding a ready-made tool that fit my needs, I built AiCli. I have used it for several months, improving it as I go. If you have similar needs, I welcome you to try it and share feedback.
 
@@ -15,8 +15,8 @@ I wanted to check Codex task progress from my phone while away from the PC, send
 
 | Platform | Version | Installer |
 | --- | --- | --- |
-| Windows 10 20H1 or newer / Windows 11, x64 | 1.0.0.18 | [Windows installer](https://github.com/xwyjh3612/aicli/releases/latest/download/AI-CLI-Setup-1.0.0.18-x64.exe) |
-| Android 8.0 or newer | 1.2.0 | [Android APK](https://github.com/xwyjh3612/aicli/releases/latest/download/AI-CLI-Android-1.2.0-release.apk) |
+| Windows 10 20H1 or newer / Windows 11, x64 | 1.0.0.19 | [Windows installer](https://github.com/xwyjh3612/aicli/releases/latest/download/AI-CLI-Setup-1.0.0.19-x64.exe) |
+| Android 8.0 or newer | 1.2.1 | [Android APK](https://github.com/xwyjh3612/aicli/releases/latest/download/AI-CLI-Android-1.2.1-release.apk) |
 
 No source build is needed to try the release. Install and authenticate your preferred CLI separately, such as [Codex CLI](https://github.com/openai/codex) or [Claude Code](https://github.com/anthropics/claude-code). AiCli does not include a model service or a paid account; provider requirements and charges still apply. PowerShell 7 is recommended, with Windows PowerShell 5.1 as a fallback.
 
@@ -24,7 +24,7 @@ No source build is needed to try the release. Install and authenticate your pref
 
 - Keep several coding projects and their launch commands in one workspace.
 - Read terminal progress and send another instruction while away from the PC.
-- Upload multiple images from your phone to a session.
+- Upload multiple images and files from your phone to a session.
 - Resume existing CLI sessions through configurable project commands.
 - See working status in the project list and Windows taskbar. Optionally keep the PC awake while a task is working.
 
@@ -45,7 +45,7 @@ Built-in commands use Codex's `--yolo` or Claude's `--dangerously-skip-permissio
 1. Keep the PC on with AiCli running, and connect both devices to the same trusted local network.
 2. In **设置 → 本机与网络** (Settings → Computer and Network), enable **手机访问服务** (Phone access). Set the local address to the PC's actual LAN address, for example `https://192.168.1.10:4280`, then save. Use **配置防火墙** (Configure firewall) if Windows blocks the connection.
 3. Click **绑定手机** (Pair phone). Scan the QR code with the Android app, then approve pairing on the PC.
-4. Select a running project on the phone to view the terminal, send a message, or upload images with **＋** next to the message box.
+4. Select a running project on the phone to view the terminal, send a message, or upload images and files (up to 24 MB each) with **＋** next to the message box. Uploads append their desktop paths to the message.
 
 Start with a shared local network. Connections across networks require your own VPN or another reachable route; there is no hosted relay. The Android app accesses the PC's terminal and does not run Codex independently. A sleeping or disconnected PC cannot serve the session.
 

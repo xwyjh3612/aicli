@@ -1,6 +1,7 @@
 #include "agent/remote_agent.h"
 #include "agent/terminal_wire_codec.h"
 #include "core/text_utils.h"
+#include "features/mobile_file_uploads.h"
 
 #include <civetweb.h>
 #include <nlohmann/json.hpp>
@@ -179,7 +180,7 @@ std::wstring SafePathSegment(std::wstring_view value) {
                           current == L'-' || current == L'_' || current == L'.';
         result.push_back(safe ? current : L'_');
     }
-    return result.empty() ? L"project" : result;
+    return result.empty() || result == L"." || result == L".." ? L"project" : result;
 }
 
 bool ValidateImageBytes(const std::string& body, std::string content_type,
@@ -808,13 +809,18 @@ int RemoteAgent::OnHttp(struct mg_connection* connection) {
     const std::string path=info->local_uri;const std::string method=info->request_method?info->request_method:"GET";
     const bool attachment_request = path.rfind("/api/conversations/", 0) == 0 &&
                                     path.ends_with("/attachment");
+    const bool file_request = path.rfind("/api/conversations/", 0) == 0 &&
+                              path.ends_with("/file");
     const auto body_result = (method=="POST"||method=="PUT")
-        ? ReadBody(connection, attachment_request ? kMaximumAttachmentBytes
-                                                  : kMaximumWireMessageBytes)
+        ? ReadBody(connection, file_request ? mobile_files::kMaximumUploadBytes
+                                            : attachment_request ? kMaximumAttachmentBytes
+                                                                 : kMaximumWireMessageBytes)
         : std::optional<std::string>{std::string{}};
     if (!body_result.has_value()) {
-        WriteError(connection, 413, attachment_request
-            ? L"图片超过 6MB 上传上限" : L"请求内容超过 1MB 安全上限");
+        WriteError(connection, 413, file_request
+            ? L"文件超过 24MB 上传上限"
+            : attachment_request ? L"图片超过 6MB 上传上限"
+                                 : L"请求内容超过 1MB 安全上限");
         return 413;
     }
     const std::string body=*body_result;
@@ -916,6 +922,21 @@ int RemoteAgent::OnHttp(struct mg_connection* connection) {
             const auto slash=rest.find('/');
             const auto project_id=Wide(slash==std::string::npos?rest:rest.substr(0,slash));
             const auto action=slash==std::string::npos?std::string{}:rest.substr(slash+1);
+            const auto conversation_exists = [&]() {
+                bool found=false;
+                try{
+                    const auto callback=conversations_callback_;
+                    const auto root=json::parse(callback?callback():"{\"items\":[]}");
+                    if(root.contains("items")&&root["items"].is_array()){
+                        for(const auto& item:root["items"]){
+                            if(item.is_object()&&item.value("id",std::string{})==Utf8(project_id)){
+                                found=true;break;
+                            }
+                        }
+                    }
+                }catch(...){found=false;}
+                return found;
+            };
             if(action=="events"&&method=="GET"){
                 std::int64_t after=0; ParseInt64(QueryValue(info,"after"),after);
                 auto callback=events_callback_;
@@ -946,19 +967,7 @@ int RemoteAgent::OnHttp(struct mg_connection* connection) {
                 if(body.empty()){WriteError(connection,400,L"图片内容为空");return 400;}
                 const auto upload_id=QueryValue(info,"uploadId");
                 if(!IsSafeUploadId(upload_id)){WriteError(connection,400,L"图片上传标识无效");return 400;}
-                bool project_found=false;
-                try{
-                    const auto callback=conversations_callback_;
-                    const auto root=json::parse(callback?callback():"{\"items\":[]}");
-                    if(root.contains("items")&&root["items"].is_array()){
-                        for(const auto& item:root["items"]){
-                            if(item.is_object()&&item.value("id",std::string{})==Utf8(project_id)){
-                                project_found=true;break;
-                            }
-                        }
-                    }
-                }catch(...){project_found=false;}
-                if(!project_found){WriteError(connection,404,L"项目不存在");return 404;}
+                if(!conversation_exists()){WriteError(connection,404,L"项目不存在");return 404;}
                 std::wstring extension;
                 if(!ValidateImageBytes(body,Header(connection,"Content-Type"),extension)){
                     WriteError(connection,400,L"仅支持有效的 JPEG、PNG 或 WebP 图片");return 400;
@@ -986,6 +995,25 @@ int RemoteAgent::OnHttp(struct mg_connection* connection) {
                 }
                 const auto absolute=std::filesystem::absolute(target,filesystem_error);
                 const auto stored_path=filesystem_error?target:absolute;
+                WriteJson(connection,201,JsonString(json{{"ok",true},{"path",Utf8(stored_path.wstring())}}));
+                return 201;
+            }
+            if(action=="file"&&method=="POST"){
+                if(!conversation_exists()){WriteError(connection,404,L"项目不存在");return 404;}
+                const auto attachment_root = store_
+                    ? mobile_projects::AttachmentRootDirectory(*store_)
+                    : std::filesystem::path{};
+                const auto saved=mobile_files::SaveUploadedFile(
+                    attachment_root,project_id,QueryValue(info,"uploadId"),
+                    QueryValue(info,"name"),body);
+                if(!saved.success){
+                    WriteError(connection,saved.http_status,
+                               saved.error.empty()?L"手机文件保存失败":saved.error);
+                    return saved.http_status;
+                }
+                std::error_code filesystem_error;
+                const auto absolute=std::filesystem::absolute(saved.path,filesystem_error);
+                const auto stored_path=filesystem_error?saved.path:absolute;
                 WriteJson(connection,201,JsonString(json{{"ok",true},{"path",Utf8(stored_path.wstring())}}));
                 return 201;
             }

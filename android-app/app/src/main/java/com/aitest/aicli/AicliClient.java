@@ -2,6 +2,7 @@ package com.aitest.aicli;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.net.Uri;
 
 import androidx.annotation.NonNull;
 
@@ -53,6 +54,8 @@ import okio.ByteString;
  */
 public final class AicliClient {
     private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+    public static final int MAX_FILE_UPLOAD_BYTES = 24 * 1024 * 1024;
+    public static final int MAX_FILE_UPLOAD_NAME_BYTES = 512;
     private static final String PREFS = "connection";
     private static final String PHONE_PREFS = "device_identity";
     private static final String PHONE_NAME_KEY = "deviceName";
@@ -523,6 +526,34 @@ public final class AicliClient {
         String path = "/api/conversations/" + safePath(conversationId)
                 + "/attachment?uploadId=" + UUID.randomUUID().toString();
         signedBinaryRequest("POST", path, image, normalizedType, callback);
+    }
+
+    public void uploadFile(String conversationId, byte[] file, String fileName,
+                           String contentType, AttachmentCallback callback) {
+        if (file == null || file.length == 0) {
+            callback.onError("文件内容为空");
+            return;
+        }
+        if (file.length > MAX_FILE_UPLOAD_BYTES) {
+            callback.onError("文件超过 24MB 上传上限");
+            return;
+        }
+        byte[] nameBytes = fileName == null
+                ? new byte[0]
+                : fileName.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (nameBytes.length == 0) {
+            callback.onError("文件名不能为空");
+            return;
+        }
+        if (nameBytes.length > MAX_FILE_UPLOAD_NAME_BYTES) {
+            callback.onError("文件名过长");
+            return;
+        }
+        String normalizedType = normalizeUploadContentType(contentType);
+        String path = "/api/conversations/" + safePath(conversationId)
+                + "/file?uploadId=" + UUID.randomUUID().toString()
+                + "&name=" + Uri.encode(fileName, "-_.~");
+        signedBinaryRequest("POST", path, file, normalizedType, callback);
     }
 
     public void listEvents(String conversationId, long afterEventId, HistoryCallback callback) {
@@ -1475,6 +1506,24 @@ public final class AicliClient {
     private static String sha256Hex(byte[] value) { try { return bytesToHex(MessageDigest.getInstance("SHA-256").digest(value)); } catch (Exception exception) { return ""; } }
     private static String bytesToHex(byte[] bytes) { StringBuilder builder = new StringBuilder(bytes.length * 2); for (byte value : bytes) builder.append(String.format(Locale.US, "%02X", value & 0xff)); return builder.toString(); }
     private static String safePath(String value) { return value == null ? "" : value.replaceAll("[^A-Za-z0-9_.-]", ""); }
+    private static String normalizeUploadContentType(String contentType) {
+        final String fallback = "application/octet-stream";
+        if (contentType == null) return fallback;
+        String value = contentType.trim();
+        int parameters = value.indexOf(';');
+        if (parameters >= 0) value = value.substring(0, parameters).trim();
+        if (value.isEmpty()) return fallback;
+        try {
+            MediaType parsed = MediaType.parse(value);
+            if (parsed == null || parsed.type().isEmpty() || parsed.subtype().isEmpty() ||
+                    "*".equals(parsed.type()) || "*".equals(parsed.subtype())) {
+                return fallback;
+            }
+            return parsed.type() + "/" + parsed.subtype();
+        } catch (IllegalArgumentException ignored) {
+            return fallback;
+        }
+    }
     private static String stringValue(JsonObject object, String name) { return object.has(name) && !object.get(name).isJsonNull() ? object.get(name).getAsString() : ""; }
     private static long longValue(JsonObject object, String name, long fallback) {
         try {

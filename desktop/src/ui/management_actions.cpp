@@ -280,21 +280,10 @@ LRESULT HandleCommand(State &context, WPARAM wparam)
     }
     if (state->mode == ManagementMode::Settings)
     {
-        if (id == kCheckUpdate)
+        if (id == kUpdateAction)
         {
-            aicli::update::CheckForUpdates();
-            RefreshUpdateStatus(*state, true);
-            return 0;
-        }
-        if (id == kDownloadUpdate)
-        {
-            const auto status = aicli::update::GetCheckStatus();
-            if (status.state == aicli::update::CheckState::Downloading ||
-                status.state == aicli::update::CheckState::WaitingToInstall)
-                aicli::update::CancelDownloadOrInstall();
-            else
-                aicli::update::DownloadAvailableUpdate(state->window);
-            RefreshUpdateStatus(*state, true);
+            if (state->settings_page == SettingsPage::About)
+                RunUpdateAction(*state);
             return 0;
         }
         if (id == kSettingsAppearance)

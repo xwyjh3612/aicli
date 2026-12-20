@@ -5,12 +5,14 @@ import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.ImageDecoder;
 import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.OpenableColumns;
 import androidx.core.content.FileProvider;
 import android.text.Editable;
 import android.text.TextWatcher;
@@ -151,33 +153,48 @@ public final class MainActivity extends AppCompatActivity {
     private int drawerTopInsetPx = Integer.MIN_VALUE;
     private int lastImeHeightPx;
     private ActivityResultLauncher<String> galleryLauncher;
+    private ActivityResultLauncher<String[]> fileLauncher;
     private ActivityResultLauncher<Uri> cameraLauncher;
     private ActivityResultLauncher<String> cameraPermissionLauncher;
     private Uri pendingCameraUri;
     private File pendingCameraFile;
-    private ImageUploadBatch imageUploadBatch;
+    private AttachmentUploadBatch attachmentUploadBatch;
 
-    private static final class PendingImage {
+    private static final class PendingUpload {
         final Uri uri;
         final File cameraFile;
+        final boolean image;
 
-        PendingImage(Uri uri, File cameraFile) {
+        PendingUpload(Uri uri, File cameraFile, boolean image) {
             this.uri = uri;
             this.cameraFile = cameraFile;
+            this.image = image;
         }
     }
 
-    private static final class ImageUploadBatch {
+    private static final class SelectedFile {
+        final String name;
+        final String contentType;
+        final byte[] bytes;
+
+        SelectedFile(String name, String contentType, byte[] bytes) {
+            this.name = name;
+            this.contentType = contentType;
+            this.bytes = bytes;
+        }
+    }
+
+    private static final class AttachmentUploadBatch {
         final AicliClient client;
         final String conversationId;
         final long serverGeneration;
-        final ArrayDeque<PendingImage> pending = new ArrayDeque<>();
+        final ArrayDeque<PendingUpload> pending = new ArrayDeque<>();
         int total;
         int completed;
         int uploaded;
         boolean uploading;
 
-        ImageUploadBatch(AicliClient client, String conversationId, long serverGeneration) {
+        AttachmentUploadBatch(AicliClient client, String conversationId, long serverGeneration) {
             this.client = client;
             this.conversationId = conversationId;
             this.serverGeneration = serverGeneration;
@@ -206,7 +223,7 @@ public final class MainActivity extends AppCompatActivity {
         // even when the manifest requests resize, so clear them explicitly.
         WindowCompat.setDecorFitsSystemWindows(getWindow(), true);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        registerImageLaunchers();
+        registerAttachmentLaunchers();
         setContentView(R.layout.activity_main);
         enforceResizableWindow();
         getWindow().getDecorView().post(this::enforceResizableWindow);
@@ -313,6 +330,8 @@ public final class MainActivity extends AppCompatActivity {
         findViewById(R.id.cameraButton).setOnClickListener(view -> openCamera());
         findViewById(R.id.galleryButton).setOnClickListener(view ->
                 galleryLauncher.launch("image/*"));
+        findViewById(R.id.fileButton).setOnClickListener(view ->
+                fileLauncher.launch(new String[]{"*/*"}));
 
         messageInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence value, int start,
@@ -388,7 +407,7 @@ public final class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
-        cancelImageUploads();
+        cancelAttachmentUploads();
         if (visibleWindowLayoutListener != null && drawerLayout != null &&
                 drawerLayout.getViewTreeObserver().isAlive()) {
             drawerLayout.getViewTreeObserver().removeOnGlobalLayoutListener(
@@ -905,7 +924,7 @@ public final class MainActivity extends AppCompatActivity {
     private void selectConversation(AicliClient.Conversation conversation,
                                     boolean closeDrawerOnSelection) {
         if (client == null) return;
-        if (!conversation.id.equals(selectedConversationId)) cancelImageUploads();
+        if (!conversation.id.equals(selectedConversationId)) cancelAttachmentUploads();
         client.closeEvents();
         final AicliClient requestClient = client;
         final long requestGeneration = serverGeneration;
@@ -948,8 +967,8 @@ public final class MainActivity extends AppCompatActivity {
 
     private void sendInput() {
         if (selectedConversationId == null || client == null) return;
-        if (isCurrentImageUpload(imageUploadBatch)) {
-            Toast.makeText(this, "请等待图片上传完成后再发送", Toast.LENGTH_SHORT).show();
+        if (isCurrentAttachmentUpload(attachmentUploadBatch)) {
+            Toast.makeText(this, "请等待附件上传完成后再发送", Toast.LENGTH_SHORT).show();
             return;
         }
         String input = messageInput.getText().toString();
@@ -978,10 +997,13 @@ public final class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void registerImageLaunchers() {
+    private void registerAttachmentLaunchers() {
         galleryLauncher = registerForActivityResult(
                 new ActivityResultContracts.GetMultipleContents(),
                 uris -> importImages(uris, null));
+        fileLauncher = registerForActivityResult(
+                new ActivityResultContracts.OpenMultipleDocuments(),
+                this::importFiles);
         cameraLauncher = registerForActivityResult(
                 new ActivityResultContracts.TakePicture(), saved -> {
                     if (saved && pendingCameraUri != null) {
@@ -1044,86 +1066,185 @@ public final class MainActivity extends AppCompatActivity {
             deleteCameraFile(cameraFile);
             return;
         }
-        if (!isCurrentImageUpload(imageUploadBatch)) {
-            cancelImageUploads();
-            imageUploadBatch = new ImageUploadBatch(client, selectedConversationId, serverGeneration);
+        enqueueUploads(uris, cameraFile, true);
+    }
+
+    private void importFiles(List<Uri> uris) {
+        if (uris == null || uris.isEmpty() || selectedConversationId == null || client == null) {
+            return;
         }
-        ImageUploadBatch batch = imageUploadBatch;
+        enqueueUploads(uris, null, false);
+    }
+
+    private void enqueueUploads(List<Uri> uris, File cameraFile, boolean images) {
+        if (!isCurrentAttachmentUpload(attachmentUploadBatch)) {
+            cancelAttachmentUploads();
+            attachmentUploadBatch = new AttachmentUploadBatch(
+                    client, selectedConversationId, serverGeneration);
+        }
+        AttachmentUploadBatch batch = attachmentUploadBatch;
         for (Uri uri : new LinkedHashSet<>(uris)) {
             if (uri == null) continue;
-            batch.pending.addLast(new PendingImage(uri, cameraFile));
+            batch.pending.addLast(new PendingUpload(uri, cameraFile, images));
             batch.total++;
         }
         updateComposerAction();
-        uploadNextImage(batch);
+        uploadNextAttachment(batch);
     }
 
-    private boolean isCurrentImageUpload(ImageUploadBatch batch) {
-        return batch != null && batch == imageUploadBatch && !isFinishing() && !isDestroyed()
+    private boolean isCurrentAttachmentUpload(AttachmentUploadBatch batch) {
+        return batch != null && batch == attachmentUploadBatch && !isFinishing() && !isDestroyed()
                 && batch.client == client && batch.serverGeneration == serverGeneration
                 && batch.conversationId.equals(selectedConversationId);
     }
 
-    private void cancelImageUploads() {
-        if (imageUploadBatch != null) {
-            for (PendingImage image : imageUploadBatch.pending) deleteCameraFile(image.cameraFile);
-            imageUploadBatch.pending.clear();
-            imageUploadBatch = null;
+    private void cancelAttachmentUploads() {
+        if (attachmentUploadBatch != null) {
+            for (PendingUpload upload : attachmentUploadBatch.pending) {
+                deleteCameraFile(upload.cameraFile);
+            }
+            attachmentUploadBatch.pending.clear();
+            attachmentUploadBatch = null;
         }
         updateComposerAction();
     }
 
-    private void uploadNextImage(ImageUploadBatch batch) {
-        if (!isCurrentImageUpload(batch) || batch.uploading) return;
-        PendingImage image = batch.pending.pollFirst();
-        if (image == null) {
-            imageUploadBatch = null;
+    private void uploadNextAttachment(AttachmentUploadBatch batch) {
+        if (!isCurrentAttachmentUpload(batch) || batch.uploading) return;
+        PendingUpload upload = batch.pending.pollFirst();
+        if (upload == null) {
+            attachmentUploadBatch = null;
             updateComposerAction();
             if (batch.uploaded > 0) {
-                Toast.makeText(this, "已上传 " + batch.uploaded + " 张图片，可继续添加或补充问题后发送",
+                Toast.makeText(this, "已上传 " + batch.uploaded
+                                + " 个附件，可继续添加或补充问题后发送",
                         Toast.LENGTH_SHORT).show();
             }
             return;
         }
         batch.uploading = true;
         updateComposerAction();
-        // Decode, compress and upload one image at a time to bound memory use
-        // and preserve the selection order when appending image references.
+        // Prepare and upload one attachment at a time to bound memory use and
+        // preserve selection order when appending desktop file references.
         new Thread(() -> {
             try {
-                byte[] bytes = prepareImage(image.uri);
+                final byte[] bytes;
+                final String fileName;
+                final String contentType;
+                if (upload.image) {
+                    bytes = prepareImage(upload.uri);
+                    fileName = "";
+                    contentType = "image/jpeg";
+                } else {
+                    SelectedFile selected = readSelectedFile(upload.uri);
+                    bytes = selected.bytes;
+                    fileName = selected.name;
+                    contentType = selected.contentType;
+                }
                 runOnUiThread(() -> {
-                    if (!isCurrentImageUpload(batch)) return;
-                    batch.client.uploadImage(batch.conversationId, bytes, "image/jpeg",
+                    if (!isCurrentAttachmentUpload(batch)) return;
+                    AicliClient.AttachmentCallback callback =
                             new AicliClient.AttachmentCallback() {
                         @Override public void onSuccess(String path) {
-                            runOnUiThread(() -> finishImageUpload(batch, path, null));
+                            runOnUiThread(() -> finishAttachmentUpload(batch, path, null));
                         }
                         @Override public void onError(String message) {
-                            runOnUiThread(() -> finishImageUpload(batch, null, message));
+                            runOnUiThread(() -> finishAttachmentUpload(batch, null, message));
                         }
-                    });
+                    };
+                    if (upload.image) {
+                        batch.client.uploadImage(
+                                batch.conversationId, bytes, contentType, callback);
+                    } else {
+                        batch.client.uploadFile(
+                                batch.conversationId, bytes, fileName, contentType, callback);
+                    }
                 });
             } catch (Exception error) {
-                runOnUiThread(() -> finishImageUpload(batch, null, error.getMessage()));
+                final String message = error.getMessage() == null
+                        ? "无法读取所选文件" : error.getMessage();
+                runOnUiThread(() -> finishAttachmentUpload(batch, null, message));
             } finally {
-                deleteCameraFile(image.cameraFile);
+                deleteCameraFile(upload.cameraFile);
             }
-        }, "aicli-image-upload").start();
+        }, upload.image ? "aicli-image-upload" : "aicli-file-upload").start();
     }
 
-    private void finishImageUpload(ImageUploadBatch batch, String path, String error) {
-        if (!isCurrentImageUpload(batch)) return;
+    private void finishAttachmentUpload(AttachmentUploadBatch batch, String path, String error) {
+        if (!isCurrentAttachmentUpload(batch)) return;
         batch.uploading = false;
         batch.completed++;
         if (path != null && !path.isEmpty()) {
             insertUploadedImagePath(path);
             batch.uploaded++;
         } else {
-            Toast.makeText(this, "第 " + batch.completed + " 张图片上传失败："
-                    + (error == null ? "电脑没有返回图片路径" : error), Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "第 " + batch.completed + " 个附件上传失败："
+                    + (error == null ? "电脑没有返回文件路径" : error), Toast.LENGTH_LONG).show();
         }
-        uploadNextImage(batch);
+        uploadNextAttachment(batch);
+    }
+
+    private SelectedFile readSelectedFile(Uri uri) throws IOException {
+        ContentResolver resolver = getContentResolver();
+        String name = "";
+        long declaredSize = -1L;
+        try (Cursor cursor = resolver.query(
+                uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE},
+                null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (nameColumn >= 0 && !cursor.isNull(nameColumn)) {
+                    name = cursor.getString(nameColumn);
+                }
+                int sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE);
+                if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) {
+                    try {
+                        declaredSize = cursor.getLong(sizeColumn);
+                    } catch (RuntimeException ignored) {
+                        declaredSize = -1L;
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Some document providers do not implement metadata queries.
+        }
+        if (name == null || name.trim().isEmpty()) {
+            String segment = uri.getLastPathSegment();
+            name = segment == null ? "" : segment;
+        }
+        if (name.isEmpty()) name = "file";
+        if (name.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                > AicliClient.MAX_FILE_UPLOAD_NAME_BYTES) {
+            throw new IOException("文件名过长");
+        }
+        if (declaredSize > AicliClient.MAX_FILE_UPLOAD_BYTES) {
+            throw new IOException("文件超过 24MB 上传上限");
+        }
+        String contentType;
+        try {
+            contentType = resolver.getType(uri);
+        } catch (RuntimeException ignored) {
+            contentType = null;
+        }
+        ByteArrayOutputStream output = new ByteArrayOutputStream(
+                declaredSize > 0 ? (int) Math.min(declaredSize, 64L * 1024L) : 8192);
+        try (InputStream input = resolver.openInputStream(uri)) {
+            if (input == null) throw new IOException("无法读取所选文件");
+            byte[] buffer = new byte[16 * 1024];
+            int total = 0;
+            while (true) {
+                int read = input.read(buffer);
+                if (read < 0) break;
+                if (read == 0) continue;
+                total += read;
+                if (total > AicliClient.MAX_FILE_UPLOAD_BYTES) {
+                    throw new IOException("文件超过 24MB 上传上限");
+                }
+                output.write(buffer, 0, read);
+            }
+        }
+        if (output.size() == 0) throw new IOException("文件内容为空");
+        return new SelectedFile(name, contentType, output.toByteArray());
     }
 
     private byte[] prepareImage(Uri uri) throws IOException {
@@ -1190,7 +1311,7 @@ public final class MainActivity extends AppCompatActivity {
 
     private void insertUploadedImagePath(String path) {
         if (path == null || path.isEmpty()) {
-            Toast.makeText(this, "电脑没有返回图片路径", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "电脑没有返回文件路径", Toast.LENGTH_LONG).show();
             return;
         }
         String current = messageInput.getText().toString();
@@ -1369,7 +1490,7 @@ public final class MainActivity extends AppCompatActivity {
     private void updateComposerAction() {
         if (sendButton == null || composerMenuButton == null || messageInput == null) return;
         boolean hasInput = messageInput.getText().length() > 0;
-        boolean uploading = isCurrentImageUpload(imageUploadBatch);
+        boolean uploading = isCurrentAttachmentUpload(attachmentUploadBatch);
         sendButton.setEnabled(hasInput && !uploading);
         sendButton.setAlpha(sendButton.isEnabled() ? 1f : 0.4f);
         composerMenuButton.setIconResource(terminalKeyPanelVisible
@@ -1380,9 +1501,9 @@ public final class MainActivity extends AppCompatActivity {
                 && "running".equalsIgnoreCase(selectedConversation.status);
         imageUploadStatus.setVisibility(uploading && running ? View.VISIBLE : View.GONE);
         if (uploading) {
-            imageUploadStatus.setText("正在上传图片（"
-                    + Math.min(imageUploadBatch.completed + 1, imageUploadBatch.total)
-                    + "/" + imageUploadBatch.total + "）");
+            imageUploadStatus.setText("正在上传附件（"
+                    + Math.min(attachmentUploadBatch.completed + 1, attachmentUploadBatch.total)
+                    + "/" + attachmentUploadBatch.total + "）");
         }
     }
 
@@ -1940,7 +2061,7 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void hideConversation() {
-        cancelImageUploads();
+        cancelAttachmentUploads();
         if (client != null) client.closeEvents();
         selectedConversation = null;
         updateProjectHeader(null);

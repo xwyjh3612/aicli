@@ -1,5 +1,6 @@
 package com.aitest.aicli;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -64,18 +65,36 @@ public final class ComposerInstrumentedTest {
     private static final String COMPUTER_ID = "composer-test-computer";
     private final AtomicInteger uploadCount = new AtomicInteger();
     private final AtomicInteger pickerCount = new AtomicInteger();
+    private final AtomicInteger fileUploadCount = new AtomicInteger();
+    private final AtomicInteger filePickerCount = new AtomicInteger();
     private final AtomicReference<List<Uri>> selection = new AtomicReference<>();
+    private final AtomicReference<List<Uri>> fileSelection = new AtomicReference<>();
     private final List<Integer> uploadedColors = Collections.synchronizedList(new ArrayList<>());
+    private final List<RecordedFileUpload> uploadedFiles =
+            Collections.synchronizedList(new ArrayList<>());
     private final List<File> imageFiles = new ArrayList<>();
     private final CountDownLatch firstUpload = new CountDownLatch(1);
     private final CountDownLatch releaseFirstUpload = new CountDownLatch(1);
     private volatile boolean delayFirstUpload;
     private volatile int failingUpload;
+    private volatile int failingFileUpload;
     private Context context;
     private Map<String, ?> savedConnectionPreferences;
     private MockWebServer server;
     private ActivityScenario<MainActivity> scenario;
     private Instrumentation.ActivityMonitor pickerMonitor;
+
+    private static final class RecordedFileUpload {
+        final String name;
+        final String contentType;
+        final byte[] bytes;
+
+        RecordedFileUpload(String name, String contentType, byte[] bytes) {
+            this.name = name;
+            this.contentType = contentType;
+            this.bytes = bytes;
+        }
+    }
 
     @Before
     public void setUp() throws Exception {
@@ -102,6 +121,20 @@ public final class ComposerInstrumentedTest {
                     return json("{\"items\":[{\"id\":\"composer-project\",\"name\":\"图片测试\","
                             + "\"provider\":\"codex\",\"type\":\"Codex\",\"group\":\"默认分组\","
                             + "\"folder\":\"\",\"status\":\"running\"}]}");
+                }
+                if (path.contains("/file?")) {
+                    int index = fileUploadCount.incrementAndGet();
+                    byte[] bytes = request.getBody().readByteArray();
+                    String name = Uri.parse("https://localhost" + path)
+                            .getQueryParameter("name");
+                    uploadedFiles.add(new RecordedFileUpload(
+                            name, request.getHeader("Content-Type"), bytes));
+                    if (index == failingFileUpload) {
+                        return json("{\"error\":\"test file failure\"}").setResponseCode(500);
+                    }
+                    JsonObject response = new JsonObject();
+                    response.addProperty("path", filePath(index, name));
+                    return json(response.toString());
                 }
                 if (path.contains("/attachment?")) {
                     int index = uploadCount.incrementAndGet();
@@ -132,6 +165,21 @@ public final class ComposerInstrumentedTest {
         scenario = ActivityScenario.launch(MainActivity.class);
         pickerMonitor = new Instrumentation.ActivityMonitor() {
             @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
+                if (Intent.ACTION_OPEN_DOCUMENT.equals(intent.getAction())) {
+                    assertEquals("*/*", intent.getType());
+                    assertTrue("The document picker must allow multiple files",
+                            intent.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false));
+                    List<Uri> uris = fileSelection.get();
+                    ClipData clips = ClipData.newUri(
+                            context.getContentResolver(), "files", uris.get(0));
+                    for (int index = 1; index < uris.size(); index++) {
+                        clips.addItem(new ClipData.Item(uris.get(index)));
+                    }
+                    filePickerCount.incrementAndGet();
+                    Intent result = new Intent();
+                    result.setClipData(clips);
+                    return new Instrumentation.ActivityResult(Activity.RESULT_OK, result);
+                }
                 if (!Intent.ACTION_GET_CONTENT.equals(intent.getAction())) return null;
                 assertEquals("image/*", intent.getType());
                 assertTrue("The gallery must allow selecting multiple images",
@@ -182,8 +230,68 @@ public final class ComposerInstrumentedTest {
             assertEquals("发送", send.getContentDescription().toString());
             assertTrue(send.isEnabled());
             assertTrue(activity.findViewById(R.id.galleryButton).isShown());
+            assertTrue(activity.findViewById(R.id.fileButton).isShown());
             assertTrue(input.getText().toString().contains(imagePath(1)));
         });
+    }
+
+    @Test
+    public void multipleFilesUploadUnchangedBytesAndKeepDraft() throws Exception {
+        byte[] report = new byte[]{0x00, 0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e,
+                0x37, (byte) 0xff, 0x0a};
+        byte[] archive = new byte[4096];
+        for (int index = 0; index < archive.length; index++) {
+            archive[index] = (byte) (index * 31);
+        }
+        Uri first = file("季度 报告.txt", report);
+        Uri second = file("数据包.bin", archive);
+        scenario.onActivity(activity ->
+                ((EditText) activity.findViewById(R.id.messageInput)).setText("请检查 "));
+        chooseFiles(first, second);
+        awaitComposer(activity -> activity.findViewById(R.id.sendButton).isEnabled()
+                && ((EditText) activity.findViewById(R.id.messageInput)).getText()
+                        .toString().contains(filePath(2, "数据包.bin")));
+        scenario.onActivity(activity -> {
+            String expected = "请检查 \"" + filePath(1, "季度 报告.txt")
+                    + "\" \"" + filePath(2, "数据包.bin") + "\" ";
+            assertEquals(expected,
+                    ((EditText) activity.findViewById(R.id.messageInput)).getText().toString());
+            assertEquals(View.GONE,
+                    activity.findViewById(R.id.imageUploadStatus).getVisibility());
+            assertTrue(activity.findViewById(R.id.fileButton).isShown());
+        });
+        assertEquals(1, filePickerCount.get());
+        assertEquals(2, fileUploadCount.get());
+        assertEquals(2, uploadedFiles.size());
+        RecordedFileUpload firstUploaded = uploadedFiles.get(0);
+        RecordedFileUpload secondUploaded = uploadedFiles.get(1);
+        assertEquals("季度 报告.txt", firstUploaded.name);
+        assertEquals("数据包.bin", secondUploaded.name);
+        assertTrue(firstUploaded.contentType.startsWith("text/plain"));
+        assertEquals("application/octet-stream", secondUploaded.contentType);
+        assertArrayEquals(report, firstUploaded.bytes);
+        assertArrayEquals(archive, secondUploaded.bytes);
+    }
+
+    @Test
+    public void oneFailedFileDoesNotBlockTheRemainingFiles() throws Exception {
+        failingFileUpload = 2;
+        Uri first = file("first.txt", "first".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Uri second = file("second.txt", "second".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Uri third = file("third.txt", "third".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        chooseFiles(first, second, third);
+        awaitComposer(activity -> activity.findViewById(R.id.sendButton).isEnabled()
+                && ((EditText) activity.findViewById(R.id.messageInput)).getText()
+                        .toString().contains(filePath(3, "third.txt")));
+        scenario.onActivity(activity -> {
+            String text = ((EditText) activity.findViewById(R.id.messageInput)).getText().toString();
+            assertTrue(text.contains(filePath(1, "first.txt")));
+            assertFalse(text.contains(filePath(2, "second.txt")));
+            assertTrue(text.contains(filePath(3, "third.txt")));
+            assertEquals(View.GONE,
+                    activity.findViewById(R.id.imageUploadStatus).getVisibility());
+        });
+        assertEquals(3, fileUploadCount.get());
     }
 
     @Test
@@ -329,6 +437,16 @@ public final class ComposerInstrumentedTest {
         });
     }
 
+    private void chooseFiles(Uri... uris) {
+        fileSelection.set(Arrays.asList(uris));
+        scenario.onActivity(activity -> {
+            if (activity.findViewById(R.id.terminalKeyBar).getVisibility() != View.VISIBLE) {
+                activity.findViewById(R.id.composerMenuButton).performClick();
+            }
+            activity.findViewById(R.id.fileButton).performClick();
+        });
+    }
+
     private Uri image(int color) throws Exception {
         File directory = new File(context.getCacheDir(), "camera");
         directory.mkdirs();
@@ -344,6 +462,17 @@ public final class ComposerInstrumentedTest {
         return FileProvider.getUriForFile(context, context.getPackageName() + ".fileprovider", file);
     }
 
+    private Uri file(String name, byte[] bytes) throws Exception {
+        File directory = new File(context.getCacheDir(), "camera");
+        directory.mkdirs();
+        File file = new File(directory, name);
+        try (FileOutputStream output = new FileOutputStream(file)) {
+            output.write(bytes);
+        }
+        imageFiles.add(file);
+        return FileProvider.getUriForFile(context, context.getPackageName() + ".fileprovider", file);
+    }
+
     private void awaitComposer(Predicate<MainActivity> condition) {
         for (int attempt = 0; attempt < 300; attempt++) {
             AtomicBoolean ready = new AtomicBoolean();
@@ -351,7 +480,7 @@ public final class ComposerInstrumentedTest {
             if (ready.get()) return;
             SystemClock.sleep(50L);
         }
-        fail("Image uploads did not finish within 15 seconds");
+        fail("Attachment uploads did not finish within 15 seconds");
     }
 
     private static MockResponse json(String body) {
@@ -359,6 +488,9 @@ public final class ComposerInstrumentedTest {
     }
 
     private static String imagePath(int index) { return "C:\\images\\image-" + index + ".jpg"; }
+    private static String filePath(int index, String name) {
+        return "C:\\uploads\\" + index + "-" + name;
+    }
 
     private static String hex(byte[] bytes) {
         StringBuilder result = new StringBuilder();

@@ -3,6 +3,7 @@
 #include "agent/conversation_bridge.h"
 #include "agent/remote_agent.h"
 #include "data/data_store.h"
+#include "features/mobile_file_uploads.h"
 #include "features/project_configuration.h"
 #include "features/project_group_views.h"
 #include "ui/group_name_dialog.h"
@@ -17,7 +18,9 @@
 #include <commctrl.h>
 #include <objbase.h>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 
 namespace
@@ -273,40 +276,60 @@ void TestUpdateSettings(HWND owner, aicli::DataStore& store, aicli::agent::Remot
         return fs::path{};
     };
     update::testing::SetServices(std::move(services));
-    update::testing::BeginAutomaticCheck();
+    HWND button{};
+    auto caption = [&] {
+        wchar_t text[64]{};
+        GetWindowTextW(button, text, 64);
+        return std::wstring{text};
+    };
     int stage{};
     Schedule(owner, [&] {
         update::testing::Poll();
         const auto window = FindOwnWindow(L"AicliManagementDialog");
-        if (!window || !update::HasAvailableUpdate()) return;
+        if (!window) return;
         auto* state = management::GetState(window);
-        management::RefreshUpdateStatus(*state, true);
+        management::RefreshUpdateStatus(*state);
+        const auto status = update::GetCheckStatus();
         if (stage == 0)
         {
-            Require(state->settings_page == management::SettingsPage::Appearance,
-                    "Settings opens on appearance page");
+            Click(window, management::kSettingsAbout);
+            button = state->update_action;
+            Require(IsWindowVisible(button) && caption() == L"检查更新", "About offers check action");
+            Click(window, management::kUpdateAction);
+            Require(caption() == L"正在检查…" && !IsWindowEnabled(button),
+                    "the same button is disabled while a check runs");
+            Click(window, management::kSettingsAppearance);
+            ++stage;
+        }
+        else if (stage == 1 && status.state == update::CheckState::Available)
+        {
             Require(RedBadgeSegments(state->settings_about) == 1,
                     "About navigation shows one red dot while another page is open");
             Click(window, management::kSettingsAbout);
-            Require(RedBadgeSegments(state->check_update) == 1,
-                    "Check update button shows one red dot");
-            Require(IsWindowVisible(state->download_update), "available update reveals download action");
-            Click(window, management::kDownloadUpdate);
+            Require(state->update_action == button && IsWindowVisible(button) &&
+                        IsWindowEnabled(button) && caption() == L"下载更新" && RedBadgeSegments(button) == 1,
+                    "discovery changes the existing button to download with a single red dot");
+            Click(window, management::kUpdateAction);
             ++stage;
         }
-        else if (update::GetCheckStatus().progress == 65)
+        else if (stage == 2 && status.progress == 65)
         {
-            Require(!IsWindowEnabled(state->check_update), "check action disabled during download");
-            wchar_t caption[64]{};
-            GetWindowTextW(state->download_update, caption, 64);
-            Require(std::wstring_view{caption} == L"取消下载", "download action becomes cancellation");
+            Require(caption() == L"取消下载" && IsWindowEnabled(button),
+                    "the download button becomes the cancel action");
+            Click(window, management::kUpdateAction);
+            ++stage;
+        }
+        else if (stage == 3 && status.state == update::CheckState::Available)
+        {
+            Require(caption() == L"下载更新", "cancel returns the same button to download");
+            Click(window, management::kUpdateAction);
             ++stage;
             Click(window, management::kClose);
         }
     });
     ShowManagementDialog(owner, ManagementMode::Settings, store, agent);
     Finish(owner);
-    Require(stage == 2 && update::GetCheckStatus().state == update::CheckState::Downloading,
+    Require(stage == 4 && update::GetCheckStatus().state == update::CheckState::Downloading,
             "closing settings leaves background download running");
     update::CancelDownloadOrInstall();
     const auto cancel_deadline = GetTickCount64() + 3000;
@@ -320,6 +343,72 @@ void TestUpdateSettings(HWND owner, aicli::DataStore& store, aicli::agent::Remot
     update::Stop();
     update::testing::SetServices({});
     std::cout << "Live settings update badges, inline download and close/cancel behavior passed\n";
+}
+
+void TestMobileFileUploads(const fs::path &root)
+{
+    namespace mobile_files = aicli::mobile_files;
+    Require(mobile_files::SanitizeUploadFileName("季度 报告(终版).pdf") ==
+                L"季度 报告(终版).pdf",
+            "UTF-8 file name is preserved");
+    Require(mobile_files::SanitizeUploadFileName("../../evil.txt") == L"evil.txt",
+            "File name traversal is discarded");
+    Require(mobile_files::SanitizeUploadFileName("CON.txt") == L"_CON.txt",
+            "Windows reserved file name is prefixed");
+    Require(mobile_files::SanitizeUploadFileName("a:b?.txt") == L"a_b_.txt",
+            "Windows invalid file name characters are replaced");
+    Require(mobile_files::SanitizeUploadFileName(std::string{"\xC0\xAF", 2}).empty(),
+            "Invalid UTF-8 file name is rejected");
+    const auto truncated = mobile_files::SanitizeUploadFileName(
+        std::string(150, 'a') + ".txt");
+    Require(truncated.size() == 120 && truncated.ends_with(L".txt"),
+            "Long file name is truncated without losing the extension");
+
+    const auto attachment_root = root / L"mobile-files";
+    const std::string original{"\x00binary\xff-content\n", 17};
+    const auto saved = mobile_files::SaveUploadedFile(
+        attachment_root, L"..", "upload-0001",
+        "..\\..\\季度 报告?.bin", original);
+    Require(saved.success && saved.http_status == 201,
+            "Generic file upload is saved");
+    Require(saved.path.filename().wstring() == L"季度 报告_.bin",
+            "Saved file keeps a sanitized original name");
+    Require(saved.path.parent_path().filename().wstring() == L"upload-0001" &&
+                saved.path.parent_path().parent_path().parent_path() == attachment_root,
+            "Each upload is isolated below the configured attachment root");
+    std::ifstream saved_input(saved.path, std::ios::binary);
+    const std::string stored((std::istreambuf_iterator<char>(saved_input)),
+                             std::istreambuf_iterator<char>());
+    Require(stored == original, "Generic upload preserves the exact bytes");
+
+    const auto retried = mobile_files::SaveUploadedFile(
+        attachment_root, L"..", "upload-0001",
+        "..\\..\\季度 报告?.bin", original);
+    Require(retried.success && retried.path == saved.path,
+            "Retrying the same upload is idempotent");
+    const auto collision = mobile_files::SaveUploadedFile(
+        attachment_root, L"..", "upload-0001",
+        "..\\..\\季度 报告?.bin", "different");
+    Require(!collision.success && collision.http_status == 409,
+            "A different file cannot overwrite an existing upload");
+    std::ifstream collision_input(saved.path, std::ios::binary);
+    const std::string unchanged((std::istreambuf_iterator<char>(collision_input)),
+                                std::istreambuf_iterator<char>());
+    Require(unchanged == original, "Rejected overwrite leaves the stored file unchanged");
+
+    Require(mobile_files::SaveUploadedFile({}, L"project", "upload-0002", "a.txt", "a")
+                    .http_status == 503,
+            "Missing attachment workspace is reported");
+    Require(mobile_files::SaveUploadedFile(attachment_root, L"project", "upload-0002",
+                                           "a.txt", {})
+                    .http_status == 400,
+            "Empty file upload is rejected");
+    const std::string oversized(mobile_files::kMaximumUploadBytes + 1, 'x');
+    Require(mobile_files::SaveUploadedFile(attachment_root, L"project", "upload-0003",
+                                           "large.bin", oversized)
+                    .http_status == 413,
+            "Oversized file upload is rejected");
+    std::cout << "Mobile generic file upload validation and storage passed\n";
 }
 
 aicli::Project TestProjectEditors(HWND owner, aicli::DataStore &store, const fs::path &directory)
@@ -591,6 +680,7 @@ int wmain()
             agent.AttachStore(&store);
             TestDialogs(owner, store, agent);
             TestUpdateSettings(owner, store, agent);
+            TestMobileFileUploads(root);
             const auto project = TestProjectEditors(owner, store, root / L"workspace");
             TestRemoteMessages(store, agent, project, root / L"workspace");
         }

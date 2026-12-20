@@ -122,6 +122,7 @@ set(AICLI_COMMON_SOURCES
     src/core/text_utils.cpp
     src/data/data_store.cpp
     src/features/git_repository.cpp
+    src/features/mobile_file_uploads.cpp
     src/features/mobile_project_creation.cpp
     "${AICLI_CIVETWEB_ROOT}/src/civetweb.c"
     "${AICLI_QRCODEGEN_ROOT}/qrcodegen.cpp"
@@ -439,6 +440,7 @@ if (NOT AICLI_USE_QT_UI)
         src/agent/terminal_wire_codec.cpp
         src/core/text_utils.cpp
         src/data/data_store.cpp
+        src/features/mobile_file_uploads.cpp
         src/features/mobile_project_creation.cpp
         src/features/project_configuration.cpp
         "${AICLI_CIVETWEB_ROOT}/src/civetweb.c"

@@ -47,8 +47,12 @@
 !/release/AI-CLI-Setup-1.0.0.17-x64.exe.sha256
 !/release/AI-CLI-Setup-1.0.0.18-x64.exe
 !/release/AI-CLI-Setup-1.0.0.18-x64.exe.sha256
+!/release/AI-CLI-Setup-1.0.0.19-x64.exe
+!/release/AI-CLI-Setup-1.0.0.19-x64.exe.sha256
 !/release/AI-CLI-Android-1.2.0-release.apk
 !/release/AI-CLI-Android-1.2.0-release.apk.sha256
+!/release/AI-CLI-Android-1.2.1-release.apk
+!/release/AI-CLI-Android-1.2.1-release.apk.sha256
 
 # Android/Gradle build state
 /android-app/.gradle/

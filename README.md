@@ -7,7 +7,7 @@
 [![Latest release](https://img.shields.io/github/v/release/xwyjh3612/aicli)](https://github.com/xwyjh3612/aicli/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-AiCli 把命令行 AI 工具组织成项目，在 Windows 原生终端里运行。电脑上的任务还没结束时，你可以用配对的 Android 手机查看实时输出、发送下一条指令，或给会话上传图片。
+AiCli 把命令行 AI 工具组织成项目，在 Windows 原生终端里运行。电脑上的任务还没结束时，你可以用配对的 Android 手机查看实时输出、发送下一条指令，或给会话上传图片和文件。
 
 我想在离开电脑时，也能用手机查看 Codex 的任务进度，发一句“继续”，或补充新的指令。找了一圈，没有找到符合自己需求的现成工具，于是做了 AiCli。自己用了几个月，边用边改，欢迎有类似需求的朋友试用和反馈。
 
@@ -15,15 +15,15 @@ AiCli 把命令行 AI 工具组织成项目，在 Windows 原生终端里运行�
 
 | 平台 | 当前版本 | 安装包 |
 | --- | --- | --- |
-| Windows 10 / 11，x64 | 1.0.0.18 | [下载 Windows 安装器](https://github.com/xwyjh3612/aicli/releases/latest/download/AI-CLI-Setup-1.0.0.18-x64.exe) |
-| Android 8.0 及以上 | 1.2.0 | [下载 Android APK](https://github.com/xwyjh3612/aicli/releases/latest/download/AI-CLI-Android-1.2.0-release.apk) |
+| Windows 10 / 11，x64 | 1.0.0.19 | [下载 Windows 安装器](https://github.com/xwyjh3612/aicli/releases/latest/download/AI-CLI-Setup-1.0.0.19-x64.exe) |
+| Android 8.0 及以上 | 1.2.1 | [下载 Android APK](https://github.com/xwyjh3612/aicli/releases/latest/download/AI-CLI-Android-1.2.1-release.apk) |
 
 使用发布的安装包即可，无需编译源码。Windows 需为 Windows 10 20H1 或更高版本。电脑需要自行安装并登录你使用的 AI CLI，例如 [Codex CLI](https://github.com/openai/codex) 或 [Claude Code](https://github.com/anthropics/claude-code)。AiCli 不包含模型服务或付费账号；模型使用条件和费用由所选 CLI 的服务商决定。推荐安装 PowerShell 7，未安装时会回退到 Windows PowerShell 5.1。
 
 ## 适合怎样使用
 
 - **同时管理几个项目**：把工作目录、CLI 类型、启动命令和备注保存在项目里，按分组切换。
-- **任务运行时离开电脑**：手机查看终端进度，输入下一条指令，或发送多张图片。
+- **任务运行时离开电脑**：手机查看终端进度，输入下一条指令，或发送图片和文件。
 - **接着之前的会话工作**：项目启动命令可以恢复最近的 Codex / Claude 会话，也可以改成自己的 CLI 命令。
 - **看出哪个任务在工作**：项目列表和任务栏显示工作状态；开启“任务运行中保持唤醒”后，任务结束会重新等待系统规定的休眠时间。
 
@@ -44,7 +44,7 @@ AiCli 把命令行 AI 工具组织成项目，在 Windows 原生终端里运行�
 1. 让电脑和手机连接同一个可信局域网，电脑保持开机并运行 AiCli。
 2. 在桌面端 **设置 → 本机与网络** 开启“手机访问服务”，填写手机可访问的局域网地址，例如 `https://192.168.1.10:4280`，保存设置。这里的 IP 要换成电脑实际的局域网 IP；防火墙不允许连接时，可使用页面上的 **配置防火墙**。
 3. 点击桌面端 **绑定手机** 显示二维码。在 Android 客户端使用扫码入口扫描，并在电脑端确认绑定。
-4. 在手机的项目列表选择正在运行的项目，即可查看终端、发送消息，或通过输入框左侧 **＋** 上传图片。
+4. 在手机的项目列表选择正在运行的项目，即可查看终端、发送消息，或通过输入框左侧 **＋** 上传图片和文件（单个文件不超过 24MB）。上传后会把电脑端保存路径加入输入框。
 
 首次建议使用同一局域网。跨网络访问需要自行配置 VPN 或其他可达的网络通道，项目不提供托管中转服务。
 
@@ -94,7 +94,7 @@ AiCli 把命令行 AI 工具组织成项目，在 Windows 原生终端里运行�
 ## 自动更新
 
 - Win32 版启动 10 秒后在后台检查，此后运行期间每 6 小时检查一次。也可在“设置 → 关于 → 检查更新”手动检查。
-- 发现新版只在“设置”“关于”“检查更新”显示红点，不弹出升级提示；检查和下载进度显示在“关于”页。
+- 发现新版后，“检查更新”原地变为“下载更新”。“设置”“关于”和更新按钮显示红点，进度显示在“关于”页，不弹出升级提示。
 - Android 在启动或返回前台时检查，成功检查后 6 小时内不重复请求。设置页提供“自动检查应用更新”开关和“检查更新”按钮。
 - Win32 点击“下载更新”后后台下载并验证大小和 SHA-256，等待当前任务完成后自动安装；下载和等待期间可取消，正式安装后禁止取消。Android 保留下载与安装确认。
 - Windows 升级沿用安装位置与数据，安装后自动打开并恢复升级前已启动的项目。终端会重启，CLI 按项目配置的启动命令恢复；Windows 仍可能要求 UAC 授权。

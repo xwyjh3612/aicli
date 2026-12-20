@@ -436,7 +436,7 @@ void DrawButton(const DRAWITEMSTRUCT *item)
     }
     RECT text_rect = rect;
     DrawTextW(item->hDC, text, -1, &text_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    if (item->CtlID == kCheckUpdate && aicli::update::HasAvailableUpdate())
+    if (item->CtlID == kUpdateAction && aicli::update::HasAvailableUpdate())
         DrawUpdateBadge(item->hDC, rect, GetDpiForWindow(item->hwndItem));
 }
 

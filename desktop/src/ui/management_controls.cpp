@@ -243,8 +243,7 @@ void CreateControls(State &state)
         state.select = MakeButton(state, L"绑定手机", kSelect, state.content);
         state.unbind = MakeButton(state, L"解绑设备", kUnbind, state.content);
         state.bind_empty = MakeButton(state, L"绑定第一台手机", kBindEmpty, state.content);
-        state.check_update = MakeButton(state, L"检查更新", kCheckUpdate, state.content);
-        state.download_update = MakeButton(state, L"下载更新", kDownloadUpdate, state.content);
+        state.update_action = MakeButton(state, L"检查更新", kUpdateAction, state.content);
         state.title_close = MakeButton(state, L"\x00D7", kClose);
         for (HWND control : {state.computer_name,
                              state.listen,
@@ -271,8 +270,7 @@ void CreateControls(State &state)
                              state.select,
                              state.unbind,
                              state.bind_empty,
-                             state.check_update,
-                             state.download_update})
+                             state.update_action})
         {
             if (control)
             {

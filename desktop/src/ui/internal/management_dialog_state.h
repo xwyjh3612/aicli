@@ -49,8 +49,7 @@ enum : int
     kTaskbarStyleIconDots = 2334,
     kSettingsAbout = 2335,
     kKeepAwake = 2336,
-    kCheckUpdate = 2337,
-    kDownloadUpdate = 2338,
+    kUpdateAction = 2337,
 };
 
 enum class SettingsPage
@@ -119,8 +118,7 @@ struct State
     HWND settings_groups{};
     HWND settings_devices{};
     HWND settings_about{};
-    HWND check_update{};
-    HWND download_update{};
+    HWND update_action{};
     aicli::update::CheckStatus update_status;
     HWND bind_empty{};
     HWND title_close{};
@@ -179,6 +177,7 @@ void SetSettingsScroll(State &state, int position);
 void LayoutSettingsContent(State &state);
 void PaintSettingsContent(State &state, HDC dc);
 void RefreshUpdateStatus(State &state, bool force = false);
+void RunUpdateAction(State &state);
 void UpdateSettingsPage(State &state, SettingsPage page);
 LRESULT CALLBACK SettingsContentProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
 LRESULT CALLBACK SettingsWheelProc(HWND control, UINT message, WPARAM wparam, LPARAM lparam,
