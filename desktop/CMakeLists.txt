@@ -173,6 +173,7 @@ else()
         src/ui/project_list_view.cpp
         src/ui/rounded_context_menu.cpp
         src/terminal/terminal_context_menu.cpp
+        src/terminal/native_file_drop.cpp
         src/ui/rounded_select_popup.cpp
         src/ui/styled_input.cpp
         ${AICLI_NATIVE_DIALOG_SOURCES}
@@ -451,6 +452,7 @@ if (NOT AICLI_USE_QT_UI)
         tests/terminal_context_menu_tests.cpp
         src/terminal/xaml_island_adapter.cpp
         src/terminal/terminal_context_menu.cpp
+        src/terminal/native_file_drop.cpp
         src/terminal/terminal_working_detector.cpp
         src/terminal/conpty_connection_bridge.cpp
         src/app/runtime_components.cpp src/app/powershell_runtime.cpp

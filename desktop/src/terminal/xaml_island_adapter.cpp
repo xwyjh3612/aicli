@@ -40,6 +40,7 @@
 #include "core/text_utils.h"
 #include "terminal/conpty_connection_bridge.h"
 #ifndef AICLI_QT_UI_BUILD
+#include "terminal/native_file_drop.h"
 #include "terminal/hyperlink_launcher.h"
 #include "terminal/codex_composer_state.h"
 #include "terminal/terminal_context_menu.h"
@@ -55,6 +56,9 @@ constexpr UINT kXamlIslandSubclassId = 0xA1C11;
 // pointer position without painting a second scrollbar or touching ConPTY.
 constexpr UINT_PTR kScrollbarHoverTimerId = 0xA1C12;
 constexpr UINT kScrollbarHoverTimerMs = 80;
+#ifndef AICLI_QT_UI_BUILD
+constexpr UINT kPasteDroppedFiles = WM_APP + 174;
+#endif
 
 namespace {
 
@@ -233,6 +237,10 @@ public:
     void Shutdown() noexcept {
         if (shutting_down_) return;
         shutting_down_ = true;
+#ifndef AICLI_QT_UI_BUILD
+        file_drop_.Detach();
+        pending_file_drops_.clear();
+#endif
         StopAll();
         if (hwnd_) {
             DragAcceptFiles(hwnd_, FALSE);
@@ -490,6 +498,9 @@ public:
         const std::wstring next_id{project_id};
         const bool changed = active_project_id_ != next_id;
         if (changed) {
+#ifndef AICLI_QT_UI_BUILD
+            pending_file_drops_.clear();
+#endif
             if (auto* current = ActiveSession()) {
                 try {
                     if (visible_) current->control.WindowVisibilityChanged(false);
@@ -537,6 +548,9 @@ public:
     }
     void Stop(std::wstring_view project_id) {
         const std::wstring id{project_id};
+#ifndef AICLI_QT_UI_BUILD
+        std::erase_if(pending_file_drops_, [&](const auto& drop) { return drop.project == id; });
+#endif
         theme_dirty_sessions_.erase(id);
         auto found = sessions_.find(id);
         if (found == sessions_.end()) return;
@@ -558,6 +572,9 @@ public:
         }
     }
     void StopAll() {
+#ifndef AICLI_QT_UI_BUILD
+        pending_file_drops_.clear();
+#endif
         SetVisible(false);
         for (auto& [_, session] : sessions_) {
             try { if (session->connection) session->connection.Close(); } catch (...) {}
@@ -839,21 +856,33 @@ public:
         try {
             const UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
             if (!count) return false;
+#ifndef AICLI_QT_UI_BUILD
+            if (count > 256) return false;
+#endif
 
             std::wstring input;
             for (UINT index = 0; index < count; ++index) {
                 const UINT length = DragQueryFileW(drop, index, nullptr, 0);
                 if (!length) continue;
+#ifndef AICLI_QT_UI_BUILD
+                if (length > 32767) return false;
+#endif
                 std::wstring path(static_cast<std::size_t>(length) + 1, L'\0');
                 const UINT copied = DragQueryFileW(
                     drop, index, path.data(), static_cast<UINT>(path.size()));
                 if (!copied) continue;
                 path.resize(copied);
+#ifndef AICLI_QT_UI_BUILD
+                if (path.find_first_of(L"\r\n\x1b") != std::wstring::npos) return false;
+#endif
                 if (!input.empty()) input.push_back(L' ');
                 input.append(QuoteDroppedPath(path));
             }
             if (input.empty()) return false;
 
+#ifndef AICLI_QT_UI_BUILD
+            return QueueDroppedInput(std::move(input));
+#else
             session->control.Focus(winrt::Windows::UI::Xaml::FocusState::Programmatic);
             if (session->control.BracketedPasteEnabled()) {
                 input.insert(0, L"\x1b[200~");
@@ -861,6 +890,7 @@ public:
             }
             session->control.RawWriteString(winrt::hstring{input});
             return true;
+#endif
         } catch (...) {
             return false;
         }
@@ -1188,6 +1218,11 @@ public:
     }
     void OnIslandDestroyed(HWND window) noexcept {
         if (hwnd_ == window) {
+#ifndef AICLI_QT_UI_BUILD
+            file_drop_.Detach();
+            file_drop_attached_ = false;
+            pending_file_drops_.clear();
+#endif
             DragAcceptFiles(hwnd_, FALSE);
             KillTimer(hwnd_, kScrollbarHoverTimerId);
             hwnd_ = nullptr;
@@ -1228,14 +1263,76 @@ public:
         UpdateNativeScrollbarHover();
     }
     const std::wstring& LastError() const { return last_error_; }
+#ifndef AICLI_QT_UI_BUILD
+    void PasteDroppedFiles() noexcept {
+        auto drops = std::move(pending_file_drops_);
+        pending_file_drops_.clear();
+        for (auto& drop : drops) {
+            const auto& project = drop.project;
+            auto& text = drop.text;
+            // A phone command or project close may have been processed first.
+            // Never paste a file into a different project or a new session.
+            auto* session = FindSession(project);
+            if (!visible_ || active_project_id_ != project || !session ||
+                !session->control || !session->initialized || session->control != drop.control) continue;
+            try {
+                auto control = session->control;
+                control.Focus(winrt::Windows::UI::Xaml::FocusState::Programmatic);
+                session = FindSession(project);
+                if (active_project_id_ != project || !session || session->control != control) continue;
+                if (control.BracketedPasteEnabled()) {
+                    text.insert(0, L"\x1b[200~");
+                    text.append(L"\x1b[201~");
+                }
+                control.RawWriteString(winrt::hstring{text});
+            } catch (...) {}
+        }
+    }
+#endif
 private:
+#ifndef AICLI_QT_UI_BUILD
+    bool QueueDroppedInput(std::wstring input) {
+        auto* session = ActiveSession();
+        if (!visible_ || !session || !session->initialized || input.empty() || shutting_down_) return false;
+        if (pending_file_drops_.size() >= 16) return false;
+        if (input.size() > 512 * 1024) return false;
+        pending_file_drops_.push_back({active_project_id_, std::move(input), session->control});
+        if (PostMessageW(hwnd_, kPasteDroppedFiles, 0, 0)) return true;
+        pending_file_drops_.pop_back();
+        return false;
+    }
+#endif
     void ConfigureSafeFileDrop() noexcept {
         if (!hwnd_) return;
+#ifndef AICLI_QT_UI_BUILD
+        if (!file_drop_attached_) {
+            try {
+                const HRESULT result = file_drop_.Attach(hwnd_, [this]() -> NativeFileDrop::Receiver {
+                    auto* session = ActiveSession();
+                    if (!visible_ || !session || !session->initialized || shutting_down_) return {};
+                    const auto project = active_project_id_;
+                    const auto control = session->control;
+                    return [this, project, control](NativeFileDrop::Paths paths) {
+                        auto* current = FindSession(project);
+                        if (active_project_id_ != project || !current || current->control != control) return false;
+                        std::wstring input;
+                        for (const auto& path : paths) {
+                            if (!input.empty()) input.push_back(L' ');
+                            input.append(QuoteDroppedPath(path));
+                        }
+                        return QueueDroppedInput(std::move(input));
+                    };
+                });
+                file_drop_attached_ = SUCCEEDED(result);
+            } catch (...) {}
+        }
+#else
         // DesktopWindowXamlSource registers an OLE drop target for XAML. It is
         // the route that reaches TermControl::_DragDropHandler and crashes in
         // this custom host. Remove it and enable the stable Win32 HDROP path
         // on the same visible child window instead.
         (void)RevokeDragDrop(hwnd_);
+#endif
         DragAcceptFiles(hwnd_, TRUE);
     }
 
@@ -1597,6 +1694,14 @@ private:
     bool has_resize_rect_{};
     bool copy_shortcut_active_{};
 #ifndef AICLI_QT_UI_BUILD
+    NativeFileDrop file_drop_;
+    bool file_drop_attached_{};
+    struct PendingFileDrop {
+        std::wstring project;
+        std::wstring text;
+        winrt::Microsoft::Terminal::Control::TermControl control{nullptr};
+    };
+    std::vector<PendingFileDrop> pending_file_drops_;
     bool context_menu_open_{};
     LinkOpener link_opener_{[](HWND owner, std::wstring_view link) { return OpenTerminalWebLink(owner, link); }};
     UINT32 context_pointer_id_{};
@@ -1617,6 +1722,10 @@ LRESULT CALLBACK XamlIslandSubclassProc(
     auto* adapter = reinterpret_cast<XamlIslandAdapter::Impl*>(reference_data);
     if (adapter) {
 #ifndef AICLI_QT_UI_BUILD
+        if (message == kPasteDroppedFiles) {
+            adapter->PasteDroppedFiles();
+            return 0;
+        }
         MSG pointer_message{};
         pointer_message.hwnd=hwnd;pointer_message.message=message;
         pointer_message.wParam=wparam;pointer_message.lParam=lparam;

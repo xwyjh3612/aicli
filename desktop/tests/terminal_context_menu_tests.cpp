@@ -3,17 +3,20 @@
 #include "terminal/terminal_context_menu.h"
 #include "terminal/codex_composer_state.h"
 #include "terminal/xaml_island_adapter.h"
+#include "terminal/native_file_drop.h"
 #include "ui/drawing_utils.h"
 
 #include <windowsx.h>
 #include <ole2.h>
 #include <appmodel.h>
 #include <shobjidl.h>
+#include <shlobj.h>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <atomic>
 #include <stdexcept>
 
 namespace {
@@ -356,6 +359,134 @@ std::wstring Literal(std::wstring_view value) {
     return result+L"'";
 }
 
+class FileDataObject final : public IDataObject {
+public:
+    explicit FileDataObject(std::vector<std::wstring> paths, bool malformed = false,
+        bool files = true) : paths_(std::move(paths)), malformed_(malformed), files_(files) {}
+    unsigned reads{};
+    std::function<void()> on_read;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (id != IID_IUnknown && id != IID_IDataObject) return E_NOINTERFACE;
+        *out = static_cast<IDataObject*>(this); AddRef(); return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+    ULONG STDMETHODCALLTYPE Release() override { const auto n = --references_; if (!n) delete this; return n; }
+    HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* format) override {
+        return files_ && format && format->cfFormat == CF_HDROP &&
+            (format->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_FORMATETC;
+    }
+    HRESULT STDMETHODCALLTYPE GetData(FORMATETC* format, STGMEDIUM* medium) override {
+        ++reads;
+        if (on_read) on_read();
+        if (!medium) return E_POINTER;
+        if (FAILED(QueryGetData(format))) return DV_E_FORMATETC;
+        std::wstring names;
+        for (const auto& path : paths_) { names += path; names.push_back(L'\0'); }
+        names.push_back(L'\0');
+        const SIZE_T bytes = sizeof(DROPFILES) + names.size() * sizeof(wchar_t);
+        const auto memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+        if (!memory) return E_OUTOFMEMORY;
+        auto* data = static_cast<unsigned char*>(GlobalLock(memory));
+        if (!data) { GlobalFree(memory); return E_OUTOFMEMORY; }
+        DROPFILES header{}; header.pFiles = malformed_ ? static_cast<DWORD>(bytes + 20) : sizeof(header);
+        header.fWide = TRUE;
+        memcpy(data, &header, sizeof(header));
+        memcpy(data + sizeof(header), names.data(), names.size() * sizeof(wchar_t));
+        GlobalUnlock(memory);
+        *medium = {}; medium->tymed = TYMED_HGLOBAL; medium->hGlobal = memory;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*, STGMEDIUM*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC*, FORMATETC*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetData(FORMATETC*, STGMEDIUM*, BOOL) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD, IEnumFORMATETC**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC*, DWORD, IAdviseSink*, DWORD*) override { return OLE_E_ADVISENOTSUPPORTED; }
+    HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
+    HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA**) override { return OLE_E_ADVISENOTSUPPORTED; }
+private:
+    std::atomic<ULONG> references_{1};
+    std::vector<std::wstring> paths_;
+    bool malformed_{}, files_{};
+};
+
+void TestFileDrop(HWND owner) {
+    auto* registered = reinterpret_cast<IDropTarget*>(GetPropW(adapter->Window(), L"OleDropTargetInterface"));
+    Require(registered != nullptr, "island registers a native OLE target for IDEA/file drags");
+    winrt::com_ptr<IDropTarget> target;
+    target.copy_from(registered);
+    adapter->Activate(L"first", false);
+    { std::scoped_lock lock(observed_input_mutex); observed_input.clear(); }
+    const std::vector<std::wstring> paths{L"C:\\test files\\中文's.java", L"C:\\test files\\second.txt"};
+    winrt::com_ptr<FileDataObject> data;
+    data.attach(new FileDataObject(paths));
+    DWORD effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+    Require(SUCCEEDED(target->DragEnter(data.get(), MK_LBUTTON, {}, &effect)) &&
+        effect == DROPEFFECT_COPY && data->reads == 0,
+        "drag enter negotiates copy without fetching delayed source data");
+    effect = DROPEFFECT_COPY;
+    Require(SUCCEEDED(target->DragOver(MK_LBUTTON, {}, &effect)) && data->reads == 0,
+        "drag over never reads source data");
+    Require(SUCCEEDED(target->Drop(data.get(), 0, {}, &effect)) && effect == DROPEFFECT_COPY,
+        "native drop accepts multiple Unicode file paths");
+    Require(data->reads == 1 && ObservedInput().empty(),
+        "drop returns to source before touching XAML or terminal input");
+    Until([] { return !ObservedInput().empty(); }, "queued file paste did not reach terminal");
+    const auto input = ObservedInput();
+    Require(input.find(Literal(paths[0]) + L" " + Literal(paths[1])) != std::wstring::npos &&
+        input.find_first_of(L"\r\n") == std::wstring::npos,
+        "drop quotes paths and does not submit the prompt");
+    winrt::com_ptr<FileDataObject> malformed;
+    malformed.attach(new FileDataObject(paths, true));
+    effect = DROPEFFECT_COPY;
+    target->Drop(malformed.get(), 0, {}, &effect);
+    Require(effect == DROPEFFECT_NONE, "malformed file payload is rejected");
+    winrt::com_ptr<FileDataObject> text;
+    text.attach(new FileDataObject(paths, false, false));
+    effect = DROPEFFECT_COPY;
+    target->DragEnter(text.get(), MK_LBUTTON, {}, &effect);
+    Require(effect == DROPEFFECT_NONE && text->reads == 0, "non-file drags are rejected without fetching data");
+    { std::scoped_lock lock(observed_input_mutex); observed_input.clear(); }
+    effect = DROPEFFECT_COPY;
+    target->Drop(data.get(), 0, {}, &effect);
+    adapter->Activate(L"second", false);
+    const auto settle = GetTickCount64() + 100;
+    Until([&] { return GetTickCount64() >= settle; }, "drop switch settles");
+    Require(ObservedInput().find(Literal(paths[0])) == std::wstring::npos,
+        "queued file does not enter another project after switching");
+    adapter->Activate(L"first", false);
+    data->on_read = [] { adapter->Activate(L"second", false); };
+    effect = DROPEFFECT_COPY;
+    target->Drop(data.get(), 0, {}, &effect);
+    Require(effect == DROPEFFECT_NONE,
+        "delayed source data cannot redirect a drop after COM pumps a project switch");
+    data->on_read = {};
+    adapter->Activate(L"first", false);
+    for (int index = 0; index < 20; ++index) {
+        effect = DROPEFFECT_COPY;
+        target->DragEnter(data.get(), MK_LBUTTON, {}, &effect);
+        target->DragLeave();
+        adapter->Activate(index % 2 ? L"first" : L"second", false);
+    }
+    adapter->Activate(L"first", false);
+    effect = DROPEFFECT_COPY;
+    target->Drop(data.get(), 0, {}, &effect);
+    adapter->Stop(L"first");
+    const auto close_settle = GetTickCount64() + 100;
+    Until([&] { return GetTickCount64() >= close_settle; }, "drop close settles");
+    Require(ObservedInput().find(Literal(paths[0])) == std::wstring::npos,
+        "queued file is cancelled when its terminal closes");
+    Require(adapter->Start(L"first", L"Write-Output 'AICLI_MENU_LINE_ONE'; Write-Output '复制第二行'; Write-Output 'DROP_SESSION_RESTARTED'",
+        std::filesystem::temp_directory_path().wstring(), L"拖放测试", owner, nullptr, {}, {},
+        [](std::wstring_view value) {
+            std::scoped_lock lock(observed_input_mutex); observed_input.append(value);
+        }), "restart isolated terminal after pending drop cancellation");
+    WaitForOutput(L"DROP_SESSION_RESTARTED", "restarted terminal remains usable after drop and close");
+    std::cout << "Native OLE file drag: delayed fetch, Unicode paths, deferred paste, cancellation and switching passed\n";
+    (void)owner;
+}
+
 void TestLinks(HWND owner, const std::wstring& cwd) {
     const std::wstring uri=L"https://example.org/a%2Fb?x=1&y=%E4%B8%AD#section";
     const auto command=L"$e=[char]27;[Console]::Write($e+'[2J'+$e+'[H'+$e+']8;;' + "+
@@ -548,7 +679,7 @@ int wmain(int argc, wchar_t** argv) {
                     << aicli::text::Utf8Text(Literal(writing)) << "," << aicli::text::Utf8Text(Literal(capture.wstring())) << ")\n";
                 command+=L"; $env:VISUAL="+Literal(L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \""+editor.wstring()+L"\"")+L"; $env:EDITOR=$env:VISUAL";
             }
-            command+=L"; $e=[char]27;[Console]::Write($e+']8;;https://developers.openai.com/codex/cli/features/'+$e+'\\'+'打开 Codex 使用说明'+$e+']8;;'+$e+'\\'+\"`r`n\"); codex --yolo --no-alt-screen -c ('projects={' + (ConvertTo-Json -InputObject (Get-Location).Path -Compress) + '={trust_level=\"trusted\"}}')";
+            command+=L"; $e=[char]27;[Console]::Write($e+']8;;https://developers.openai.com/codex/cli/features/'+$e+'\\'+'打开 Codex 使用说明'+$e+']8;;'+$e+'\\'+\"`r`n\"); codex --yolo --no-alt-screen";
         }
         Require(island.Start(L"first", command,
             cwd, L"右键测试", owner, nullptr, {}, {},
@@ -577,6 +708,7 @@ int wmain(int argc, wchar_t** argv) {
             WaitForOutput(L"SECOND_ISOLATED_SESSION", "second terminal output did not become available");
             std::cout << "Second terminal output ready\n";
             island.Activate(L"first");
+            TestFileDrop(owner);
             if (headless_input) {
                 TestMenuAvailability();
                 std::cout << "Headless menu availability passed; clipboard/hardware actions require an unlocked desktop\n";
