@@ -216,6 +216,9 @@ int wmain(int argc, wchar_t **argv) {
       wchar_t executable[32768]{};GetModuleFileNameW(nullptr,executable,32768);
       const auto helper=std::filesystem::path(executable).parent_path()/L"aicli-service-tools.exe";
       const auto original=LR"(codex --yolo --no-alt-screen -c ('projects={' + (ConvertTo-Json -InputObject (Get-Location).Path -Compress) + '={trust_level="trusted"}}') resume --last)";
+      Require(aicli::services::WithCodexTools(original,L"fixture-project",helper).find(L"tui.animations=true")!=std::wstring::npos,"Codex animation default absent");
+      const auto custom=std::wstring(original)+L" -c tui.animations=false";
+      Require(aicli::services::WithCodexTools(custom,L"fixture-project",helper).find(L"tui.animations=true")==std::wstring::npos,"explicit animation preference overwritten");
       const auto script=aicli::services::PrepareCodexStartupScript(original,L"fixture-project",helper,directory,scripts);
       std::ifstream input(script,std::ios::binary);const std::string bytes((std::istreambuf_iterator<char>(input)),{});
       Require(bytes.starts_with("\xEF\xBB\xBF"),"script missing UTF-8 BOM");
@@ -269,6 +272,14 @@ int wmain(int argc, wchar_t **argv) {
         Require(panel.ActiveId()=="batch","failed stop removed service tab");
         panel.CompleteClose(L"project","batch",true);
         Require(!panel.Expanded(),"successful stop left closed service selected");
+        auto stopped=Json::array({{{"id","batch"},{"name","batch"},{"state","stopped"},{"exit_code",0}}});
+        panel.Update(stopped);panel.CompleteClose(L"project","batch",true);
+        for(int i=0;i<3;++i){panel.SetProject(L"other");panel.Update(Json::array());panel.SetProject(L"project");panel.Update(stopped);
+          Require(!panel.Expanded(),"closed service reopened after project switch");}
+        stopped[0]["state"]="starting";panel.Update(stopped);Require(panel.ActiveId()=="batch","new service startup did not reopen closed tab");
+        panel.SetProject(L"other");panel.CompleteClose(L"project","batch",true);
+        stopped[0]["state"]="stopped";panel.SetProject(L"project");panel.Update(stopped);
+        Require(!panel.Expanded(),"close completion while another project active reopened tab");
       }DestroyWindow(owner);
       std::cout<<"Service tab waits for force stop; failed stop retains access and confirmed stop closes tab\n";return 0;
     }

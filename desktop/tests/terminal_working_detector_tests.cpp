@@ -162,6 +162,42 @@ bool TestChangedProtocolStillUsesFallback() {
     return ok;
 }
 
+bool TestCodexStaticWorkingTitles() {
+    StateRecorder recorder;
+    TerminalWorkingDetector detector(AgentTitleProtocol::Codex,[&](bool working){recorder.Push(working);},100ms);
+    detector.Observe(Title(L"project"));
+    bool ok=Check(recorder.WaitFor({false}),"Codex initializes idle");
+    detector.Observe(Title(L"Working"));
+    ok&=Check(recorder.WaitFor({false,true}),"static Working title activates existing status management");
+    std::this_thread::sleep_for(200ms);
+    ok&=Check(recorder.Snapshot()==std::vector<bool>({false,true}),"static working state incorrectly expired");
+    detector.Observe(Title(L"project"));
+    ok&=Check(recorder.WaitFor({false,true,false}),"completion clears static working state");
+    detector.Observe(Title(L"Working (4m 00s • esc to interrupt)"));
+    ok&=Check(recorder.WaitFor({false,true,false,true}),"timer working title unrecognized");
+    detector.ObserveInput(L"\x03");
+    ok&=Check(recorder.WaitFor({false,true,false,true,false}),"interrupt clears static working state");
+    detector.Observe(Title(L"Working directory"));
+    ok&=Check(recorder.Snapshot()==std::vector<bool>({false,true,false,true,false}),"ordinary project title falsely marked working");
+    return ok;
+}
+
+bool TestCodexTaskStateProtocol() {
+    StateRecorder recorder;
+    TerminalWorkingDetector detector(AgentTitleProtocol::Codex,[&](bool working){recorder.Push(working);},100ms);
+    detector.Observe(L"\x1b]7501;state=idle:app=codex\x1b\\");
+    bool ok=Check(recorder.WaitFor({false}),"Codex explicit idle signal initializes state");
+    detector.Observe(L"\x1b]7501;state=work");detector.Observe(L"ing:app=codex\x1b\\"+Title(L"project"));
+    ok&=Check(recorder.WaitFor({false,true}),"split working signal overrides idle project title");
+    std::this_thread::sleep_for(200ms);
+    ok&=Check(recorder.Snapshot()==std::vector<bool>({false,true}),"explicit work expired without output");
+    detector.Observe(L"\x1b]7501;state=done:app=codex\x07"+Title(L"⠋ project"));
+    ok&=Check(recorder.WaitFor({false,true,false}),"done signal overrides stale spinner title");
+    detector.Observe(L"\x1b]7501;state=working:app=other\x07");
+    ok&=Check(recorder.Snapshot()==std::vector<bool>({false,true,false}),"other application's state was treated as Codex");
+    return ok;
+}
+
 bool TestActivityLeaseAndFiltering() {
     StateRecorder recorder;
     constexpr auto lease = 300ms;
@@ -366,6 +402,8 @@ int main() {
     ok &= TestCodexInlineScrollbackCommand();
     ok &= TestClaudeOldAndNewTitles();
     ok &= TestCodexTitleAndStartupGuard();
+    ok &= TestCodexStaticWorkingTitles();
+    ok &= TestCodexTaskStateProtocol();
     ok &= TestChangedProtocolStillUsesFallback();
     ok &= TestActivityLeaseAndFiltering();
     ok &= TestIdleOverridesActivityInSameBatch();

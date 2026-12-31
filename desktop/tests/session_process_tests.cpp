@@ -325,6 +325,48 @@ void Run(const fs::path& base, const fs::path& cleanup_script) {
 int wmain(int argc, wchar_t** argv) {
     fs::path base;
     try {
+        if(argc==2&&std::wstring_view(argv[1])==L"--codex-motion-only"){
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            base=fs::temp_directory_path()/(L"aicli-codex-motion-"+std::to_wstring(GetCurrentProcessId()));fs::create_directories(base);
+            const auto script=base/L"motion.ps1";
+            {std::ofstream file(script);file<<"codex --yolo --no-alt-screen -c tui.animations=true 'Reply only OK without using tools.'\n";}
+            std::mutex mutex;std::wstring output;size_t chunks{};std::vector<ULONGLONG> times;
+            auto bridge=winrt::make_self<aicli::terminal::ConPtyConnectionBridge>(base.wstring(),L"codex",
+                [&](std::wstring_view value){std::scoped_lock lock(mutex);output+=value;++chunks;
+                    if(value.find(L"\x1b]0;")!=std::wstring_view::npos)times.push_back(GetTickCount64());},
+                std::function<void(uint32_t,uint32_t)>{},std::function<void(std::wstring_view)>{},false,false,script.wstring());
+            bridge->Start();const auto deadline=GetTickCount64()+45000;
+            while(GetTickCount64()<deadline){bool done;{std::scoped_lock lock(mutex);done=output.find(L"OK")!=std::wstring::npos&&output.find(L"Worked for")!=std::wstring::npos;}if(done)break;Sleep(20);}
+            bridge->Close();
+            const int bytes=WideCharToMultiByte(CP_UTF8,0,output.data(),static_cast<int>(output.size()),nullptr,0,nullptr,nullptr);
+            std::string utf8(bytes,'\0');WideCharToMultiByte(CP_UTF8,0,output.data(),static_cast<int>(output.size()),utf8.data(),bytes,nullptr,nullptr);
+            {std::ofstream file(base/L"output.vt",std::ios::binary);file<<utf8;}
+            std::cout<<"Real Codex output chunks="<<chunks<<" status frames="<<times.size()<<"\n";
+            Require(times.size()>10&&output.find(L"state=working:app=codex")!=std::wstring::npos&&output.find(L"state=done:app=codex")!=std::wstring::npos,
+                "Codex status did not animate or finish; inspect captured output");
+            size_t fastFrames{};for(size_t i=1;i<times.size();++i)if(times[i]-times[i-1]<300)++fastFrames;
+            Require(fastFrames>5,"Codex animation refresh slowed");
+            std::wcout<<L"Captured TUI: "<<base.wstring()<<std::endl;return 0;
+        }
+        if(argc==2&&std::wstring_view(argv[1])==L"--tty-only"){
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            base=fs::temp_directory_path()/(L"aicli-tty-tests-"+std::to_wstring(GetCurrentProcessId()));fs::create_directories(base);
+            {std::ofstream file(base/L"probe.js");file<<"console.log('TTY_PROBE '+JSON.stringify({stdin:process.stdin.isTTY,stdout:process.stdout.isTTY,stderr:process.stderr.isTTY}));";}
+            {std::ofstream file(base/L"probe.ps1");file<<"& node '"<<(base/L"probe.js").string()<<"'\n";}
+            const auto command=L"& '"+(base/L"probe.ps1").wstring()+L"'";
+            {std::ofstream file(base/L"startup.ps1");file<<"& '"<<(base/L"probe.ps1").string()<<"'\n";}
+            for(bool script:{false,true}){
+                std::mutex mutex;std::wstring output;
+                auto bridge=winrt::make_self<aicli::terminal::ConPtyConnectionBridge>(base.wstring(),command,
+                    [&](std::wstring_view value){std::scoped_lock lock(mutex);output+=value;},
+                    std::function<void(uint32_t,uint32_t)>{},std::function<void(std::wstring_view)>{},false,false,
+                    script?(base/L"startup.ps1").wstring():L"");
+                bridge->Start();const auto deadline=GetTickCount64()+15000;while(GetTickCount64()<deadline){
+                    {std::scoped_lock lock(mutex);if(output.find(L"TTY_PROBE {")!=std::wstring::npos)break;}Sleep(20);}
+                bridge->Close();std::wcout<<(script?L"SCRIPT: ":L"INLINE: ")<<output<<std::endl;
+            }
+            return 0;
+        }
         if(argc==2&&std::wstring_view(argv[1])==L"--script-only"){
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             base=fs::temp_directory_path()/(L"aicli-script-tests-"+std::to_wstring(GetCurrentProcessId()));

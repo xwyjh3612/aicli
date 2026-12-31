@@ -304,6 +304,9 @@ std::vector<wchar_t> BuildTerminalEnvironment() {
     variables.erase(L"TERM");
     variables.erase(L"COLORTERM");
     variables.erase(L"TERM_PROGRAM");
+    // This is a real interactive GUI terminal. Do not inherit no-color hints
+    // from the shell which launched AiCli; Codex uses colors for shimmer.
+    variables.erase(L"NO_COLOR");
 
     size_t required = 1;
     for (const auto& [name, value] : variables) required += name.size() + value.size() + 2;

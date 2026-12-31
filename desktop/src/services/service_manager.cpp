@@ -933,8 +933,12 @@ std::wstring WithCodexTools(std::wstring command, std::wstring_view project,
     pos += 2;
   }
   std::wstring injected;
+  // Keep the native TUI's timer and shimmer active in the embedded terminal.
+  // An explicit per-project preference remains authoritative.
+  if (command.find(L"tui.animations") == std::wstring::npos)
+    injected += L" -c tui.animations=true";
   if (command.find(L"mcp_servers.aicli_services") == std::wstring::npos)
-    injected = L" -c '" + quoted + L"'";
+    injected += L" -c '" + quoted + L"'";
   if (command.find(L"[AiCli project services]") == std::wstring::npos) {
     auto policy = text::WideText(std::string("developer_instructions=") +
                                  literal(std::string(CodexServicePolicy)));

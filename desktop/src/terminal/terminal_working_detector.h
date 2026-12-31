@@ -72,6 +72,7 @@ private:
     bool ready_seen_{};
     bool fallback_armed_{};
     bool title_working_{};
+    bool codex_state_protocol_seen_{};
     bool activity_active_{};
     bool stopping_{};
     std::chrono::milliseconds activity_lease_{};

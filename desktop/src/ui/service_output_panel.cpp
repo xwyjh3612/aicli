@@ -29,6 +29,7 @@ struct ServiceOutputPanel::Impl {
   std::vector<TabItem> items;
   std::unordered_map<std::wstring, std::vector<TabItem>> project_items;
   std::unordered_map<std::wstring, std::string> project_selection;
+  std::unordered_map<std::wstring, services::Json> project_configs;
   std::string active_command;
   std::function<bool(const std::string &)> create_command;
   std::function<void(const std::string &)> close_command;
@@ -452,11 +453,14 @@ void ServiceOutputPanel::SetProject(std::wstring_view project) {
   if (s.project == project)
     return;
   s.project_items[s.project] = s.items;
+  s.project_configs[s.project] = s.configs;
   s.project_selection[s.project] = s.expanded ? s.selected : s.active_command;
   s.project = project;
   s.items = s.project_items[s.project];
   s.offset = 0;
-  s.configs = services::Json::array();
+  const auto saved = s.project_configs.find(s.project);
+  s.configs = saved == s.project_configs.end() ? services::Json::array()
+                                               : saved->second;
   s.selected.clear();
   const bool changed = s.expanded || !s.active_command.empty();
   s.expanded = false;

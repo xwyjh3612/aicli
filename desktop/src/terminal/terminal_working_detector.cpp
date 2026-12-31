@@ -287,6 +287,14 @@ void TerminalWorkingDetector::ObserveInput(std::wstring_view input) {
 
 bool TerminalWorkingDetector::TitleShowsWorking(std::wstring_view title) const {
     if (!protocol_) return false;
+    if(*protocol_==AgentTitleProtocol::Codex){
+        while(!title.empty()&&std::iswspace(title.front()))title.remove_prefix(1);
+        while(!title.empty()&&std::iswspace(title.back()))title.remove_suffix(1);
+        const auto status=[](std::wstring_view value){return value==L"Working"||value==L"Working..."||value==L"Working…"||
+            value.starts_with(L"Working (");};
+        if(status(title))return true;
+        if(title.size()>2&&std::wstring_view(L"|/-\\").find(title.front())!=std::wstring_view::npos&&title[1]==L' '&&status(title.substr(2)))return true;
+    }
     const std::wstring_view frames = *protocol_ == AgentTitleProtocol::Claude
         // Claude Code changed its title animation in 2.1.x.  Keep the old
         // braille frames as well so older installed versions continue to
@@ -443,7 +451,18 @@ TerminalWorkingDetector::ParseTerminalTitles() {
         }
 
         const std::wstring_view command{pending_.data() + 2, separator - 2};
-        if (command == L"0" || command == L"2") {
+        if(*protocol_==AgentTitleProtocol::Codex&&command==L"7501"){
+            const std::wstring_view payload{pending_.data()+separator+1,end-separator-1};
+            const auto stateEnd=payload.find(L':');
+            const auto state=payload.substr(0,stateEnd);
+            const auto app=stateEnd==std::wstring_view::npos?std::wstring_view{}:payload.substr(stateEnd);
+            const bool codex=app==L":app=codex"||app.starts_with(L":app=codex:");
+            if(codex&&(state==L"state=working"||state==L"state=done"||state==L"state=idle")){
+                codex_state_protocol_seen_=true;ready_seen_=true;
+                const bool working=state==L"state=working";
+                signal=working?TitleSignal::Working:TitleSignal::Idle;Publish(working);
+            }
+        }else if ((command == L"0" || command == L"2")&&!codex_state_protocol_seen_) {
             const std::wstring_view title{
                 pending_.data() + separator + 1, end - separator - 1};
             const bool working = TitleShowsWorking(title);
