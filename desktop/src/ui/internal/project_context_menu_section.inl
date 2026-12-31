@@ -6,9 +6,6 @@ void OpenProjectFolder(){const int index=SelectedProjectIndex();if(index<0||inde
 void OpenProjectPowerShell(){const int index=SelectedProjectIndex();if(index<0||index>=(int)g_projects.size())return;std::wstring error;if(!aicli::app::OpenPowerShellAt(g_projects[index].folder,&error))MessageBoxW(g_hwnd,error.c_str(),L"用 PowerShell 打开项目目录",MB_OK|MB_ICONWARNING);}
 void MoveSelectedProjectToGroup(const std::wstring& group){const int index=SelectedProjectIndex();if(index<0||index>=(int)g_projects.size())return;g_projects[index].group=group;g_store.SaveProject(g_projects[index]);g_group_name=group;g_store.SetSetting(L"last_group",group);RefreshProjectList();SetStatusText(L"项目已移动到 "+group);Layout();}
 void MoveSelectedProjectToDefaultGroup(){MoveSelectedProjectToGroup(DefaultGroupName());}
-void CreateGroupFromHeader(){
-    std::wstring name;if(!aicli::ui::ShowGroupNameDialog(g_hwnd,L"添加分组",L"创建后会立即切换到这个分组。",L"",g_light_theme,name))return;std::wstring error;if(!g_store.AddGroup(name,&error)){MessageBoxW(g_hwnd,error.c_str(),L"添加分组",MB_OK|MB_ICONWARNING);return;}g_groups=g_store.LoadGroups();g_group_name=name;g_store.SetSetting(L"last_group",name);RefreshProjectList();RefreshProjectDetails();Layout();SetStatusText(L"已创建分组 "+name);
-}
 void ShowProjectContextMenu(HWND owner,LPARAM position){
     int index=SelectedProjectIndex();
     POINT screen{};

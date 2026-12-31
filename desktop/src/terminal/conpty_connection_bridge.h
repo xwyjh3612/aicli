@@ -29,7 +29,10 @@ struct ConPtyConnectionBridge :
         std::wstring startup_command,
         std::function<void(std::wstring_view)> output_observer = {},
         std::function<void(std::uint32_t, std::uint32_t)> resize_observer = {},
-        std::function<void(std::wstring_view)> input_observer = {});
+        std::function<void(std::wstring_view)> input_observer = {},
+        bool direct_process = false,
+        bool output_only = false,
+        std::wstring startup_script = {});
     ~ConPtyConnectionBridge();
 
     void Initialize(const winrt::Windows::Foundation::Collections::ValueSet& settings);
@@ -39,6 +42,9 @@ struct ConPtyConnectionBridge :
     void SetLightTheme(bool light_theme) noexcept;
     void RefreshViewport() noexcept;
     void Close() noexcept;
+    // Display logs from the manager-owned PowerShell service without launching
+    // a second shell or giving the viewer ownership of the service process.
+    void SyncOutputLog(std::wstring_view log, std::wstring_view generation);
 
     winrt::event_token TerminalOutput(
         const winrt::Microsoft::Terminal::TerminalConnection::TerminalOutputHandler& handler);
@@ -66,7 +72,12 @@ private:
     std::wstring working_directory_;
     std::wstring startup_command_;
     std::wstring shell_command_line_;
+    std::wstring startup_script_;
     bool shell_is_powershell7_{};
+    bool direct_process_{};
+    bool output_only_{};
+    std::wstring output_log_, output_generation_;
+    bool output_pending_{};
     std::function<void(std::wstring_view)> output_observer_;
     std::function<void(std::uint32_t, std::uint32_t)> resize_observer_;
     std::function<void(std::wstring_view)> input_observer_;

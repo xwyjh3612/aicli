@@ -1,4 +1,5 @@
 #include "app/runtime_components.h"
+#include "app/diagnostics.h"
 #include "core/text_utils.h"
 #include "terminal/terminal_context_menu.h"
 #include "terminal/codex_composer_state.h"
@@ -18,6 +19,13 @@
 #include <mutex>
 #include <atomic>
 #include <stdexcept>
+#include <windows.ui.xaml.hosting.desktopwindowxamlsource.h>
+#include <winrt/Windows.UI.Xaml.Hosting.h>
+#include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Automation.Peers.h>
+#include <winrt/Windows.UI.Xaml.Input.h>
+#include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Microsoft.Terminal.Control.h>
 
 namespace {
 aicli::terminal::XamlIslandAdapter* adapter{};
@@ -26,6 +34,7 @@ bool cancel_menu{}, switch_project{};
 unsigned menu_count{};
 bool physical_pick{}, physical_pick_failed{};
 bool headless_input{};
+bool switch_stress{};
 std::wstring observed_input;
 std::mutex observed_input_mutex;
 std::vector<std::wstring> opened_links;
@@ -584,12 +593,144 @@ void TestCodexInput(HWND owner, const std::filesystem::path& capture) {
 }
 } // namespace
 
+void TestXamlDiagnostics(HWND owner, const std::filesystem::path& directory) {
+    const auto logs = directory / L"diagnostics-test";
+    aicli::diagnostics::Start(logs);
+    const auto application = winrt::Windows::UI::Xaml::Application::Current();
+    bool observed = false, originally_unhandled = false;
+    // Only this fixture handles the deliberately injected error. Production
+    // logs it first and leaves Handled unchanged.
+    auto subscription = application.UnhandledException(winrt::auto_revoke,
+        [&](const auto&, const winrt::Windows::UI::Xaml::UnhandledExceptionEventArgs& args) {
+            if (args.Exception().value == static_cast<HRESULT>(0x80040201) &&
+                std::wstring_view(args.Message()).find(L"AICLI_DIAGNOSTIC_PROBE") != std::wstring_view::npos) {
+                originally_unhandled = !args.Handled();
+                observed = true; args.Handled(true);
+            }
+        });
+    winrt::Windows::UI::Xaml::Hosting::DesktopWindowXamlSource source;
+    winrt::check_hresult(source.as<IDesktopWindowXamlSourceNative>()->AttachToWindow(owner));
+    winrt::Windows::UI::Xaml::Controls::Grid grid;
+    bool raised = false;
+    auto size_subscription = grid.SizeChanged(winrt::auto_revoke, [&](const auto&, const auto&) {
+        if (!raised) {
+            raised = true;
+            throw winrt::hresult_error(static_cast<HRESULT>(0x80040201), L"AICLI_DIAGNOSTIC_PROBE");
+        }
+    });
+    source.Content(grid); grid.Width(123); grid.Height(97); grid.UpdateLayout();
+    Until([&] { grid.UpdateLayout(); return observed; }, "XAML original exception event not observed", 3000);
+    Require(originally_unhandled, "diagnostic handler must leave original exception unhandled");
+    source.Content(nullptr); source.Close();
+    aicli::diagnostics::Stop();
+    bool recorded = false;
+    for (const auto& entry : std::filesystem::directory_iterator(logs)) {
+        std::ifstream input(entry.path(), std::ios::binary);
+        const std::string content{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+        recorded |= content.find("event=xaml.unhandled hresult=0x80040201") != std::string::npos &&
+            content.find("AICLI_DIAGNOSTIC_PROBE") != std::string::npos;
+    }
+    Require(recorded, "production XAML handler did not save original exception");
+    std::cout << "Original XAML exception recorded through real SizeChanged event\n";
+}
+
+void TestSessionSwitching(HWND owner) {
+    using namespace winrt::Windows::UI::Xaml;
+    using Automation::Peers::FrameworkElementAutomationPeer;
+    const auto first = adapter->SessionControlForTesting(L"first");
+    const auto second = adapter->SessionControlForTesting(L"second");
+    std::vector<Automation::Peers::AutomationPeer> peers;
+    for (const auto* id : {L"first", L"second"}) {
+        Require(adapter->Activate(id, false), "activate session before establishing automation peer");
+        adapter->SetVisible(true);
+        const auto control = adapter->SessionControlForTesting(id);
+        Until([&] { control.UpdateLayout(); return control.ActualWidth() > 0 && control.ActualHeight() > 0; }, "terminal has no layout size");
+        peers.push_back(FrameworkElementAutomationPeer::CreatePeerForElement(control));
+        Require(static_cast<bool>(peers.back()), "terminal automation peer was not established");
+        (void)peers.back().GetBoundingRectangle();
+        std::cout << "Established automation peer for " << aicli::text::Utf8Text(id) << '\n';
+    }
+    bool unexpected = false;
+    auto errors = Application::Current().UnhandledException(winrt::auto_revoke,
+        [&](const auto&, const UnhandledExceptionEventArgs& args) {
+            unexpected = true; args.Handled(true); // Keep only the test alive to report the failure.
+        });
+    auto pump = [&] {
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            if (adapter->PreTranslateMessage(message)) continue;
+            TranslateMessage(&message); DispatchMessageW(&message);
+        }
+        Require(!unexpected, "project switching caused an unhandled XAML exception");
+    };
+    unsigned size_events = 0, zero_sizes = 0;
+    auto inspect_size = [&](const auto&, const SizeChangedEventArgs& args) {
+        ++size_events;
+        if (args.NewSize().Width <= 0 || args.NewSize().Height <= 0) ++zero_sizes;
+    };
+    auto first_size = first.SizeChanged(winrt::auto_revoke, inspect_size);
+    auto second_size = second.SizeChanged(winrt::auto_revoke, inspect_size);
+    for (int index = 0; index < 600; ++index) {
+        const bool activate_first = index % 2 == 0;
+        Require(adapter->Activate(activate_first ? L"first" : L"second", false), "switch active session");
+        if (index % 7 == 0) {
+            RECT size{0, 0, 740 + index % 11 * 13, 480 + index % 9 * 17};
+            adapter->Resize(size);
+        }
+        pump();
+        (void)peers[activate_first ? 0 : 1].GetBoundingRectangle();
+        const auto selected = activate_first ? first : second;
+        const auto hidden = activate_first ? second : first;
+        Require(selected.Opacity() == 1.0 && selected.IsHitTestVisible() && selected.IsEnabled() && selected.IsTabStop(), "active terminal input/display state wrong");
+        Require(hidden.Opacity() == 0.0 && !hidden.IsHitTestVisible() && !hidden.IsEnabled() && !hidden.IsTabStop(), "hidden terminal receives mouse or keyboard focus");
+        Require(hidden.Visibility() == Visibility::Visible && hidden.ActualWidth() > 0 && hidden.ActualHeight() > 0, "hidden terminal lost layout size");
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 2, QS_ALLINPUT);
+        pump();
+    }
+    Require(size_events > 0 && zero_sizes == 0, "switching generated a zero-size terminal event");
+    for (int index = 0; index < 40; ++index) {
+        adapter->SetVisible(false);
+        adapter->Activate(index % 2 ? L"first" : L"second", false);
+        adapter->SetVisible(true);
+        if (index % 5 == 0) adapter->SetTheme(index % 10 == 0);
+        pump();
+    }
+    adapter->SetTheme(false);
+    adapter->Activate(L"first");
+    Require(adapter->WriteInput(L"second", L"Write-Output 'HIDDEN_SESSION_STILL_RUNNING'\r"), "background terminal stopped accepting input");
+    Until([&] { return adapter->ReadEntireBuffer(L"second").find(L"\nHIDDEN_SESSION_STILL_RUNNING") != std::wstring::npos; }, "background terminal lost output");
+    Require(adapter->ReadEntireBuffer(L"first").find(L"HIDDEN_SESSION_STILL_RUNNING") == std::wstring::npos, "background input leaked into selected terminal");
+    Require(adapter->SubmitInput(L"first", L"Write-Output 'ACTIVE_SESSION_INPUT_OK'"), "active input failed after switching");
+    WaitForOutput(L"ACTIVE_SESSION_INPUT_OK", "active terminal failed to execute submitted input");
+    first.Focus(FocusState::Programmatic);
+    adapter->Activate(L"second", false);
+    pump();
+    if (second.XamlRoot()) {
+        auto focused = Input::FocusManager::GetFocusedElement(second.XamlRoot()).try_as<DependencyObject>();
+        bool inside_second = false;
+        while (focused) {
+            if (focused == second) { inside_second = true; break; }
+            focused = Media::VisualTreeHelper::GetParent(focused);
+        }
+        Require(inside_second, "focus remained in hidden terminal");
+    }
+    Require(adapter->Start(L"closing", L"Write-Output 'CLOSING_SESSION'", std::filesystem::temp_directory_path().wstring(), L"关闭测试", owner, nullptr), "start close-test terminal");
+    adapter->Activate(L"first");
+    adapter->Stop(L"closing");
+    pump();
+    Require(!adapter->HasSession(L"closing"), "hidden terminal failed to close");
+    Require(zero_sizes == 0 && !unexpected, "visibility/theme/close produced a layout exception");
+    std::cout << "600 terminal switches with UI Automation and resize passed\n";
+    std::cout << "Visibility, theme, background output, submitted input, focus transfer and hidden close passed\n";
+}
+
 int wmain(int argc, wchar_t** argv) {
     bool interactive=false,codex=false;
     for(int index=1;index<argc;++index){
         interactive |= std::wstring_view(argv[index])==L"--interactive";
         codex |= std::wstring_view(argv[index])==L"--codex";
         headless_input |= std::wstring_view(argv[index])==L"--headless";
+        switch_stress |= std::wstring_view(argv[index])==L"--switch-stress";
     }
     wchar_t executable[32768]{};
     GetModuleFileNameW(nullptr, executable, 32768);
@@ -602,7 +743,7 @@ int wmain(int argc, wchar_t** argv) {
             CLSCTX_INPROC_SERVER, IID_PPV_ARGS(activation.put()));
         DWORD pid{};
         const std::wstring arguments=(interactive?L"--interactive ":L"")+
-            std::wstring(codex?L"--codex ":L"")+std::wstring(headless_input?L"--headless":L"");
+            std::wstring(codex?L"--codex ":L"")+std::wstring(headless_input?L"--headless ":L"")+std::wstring(switch_stress?L"--switch-stress":L"");
         if (SUCCEEDED(result)) result = activation->ActivateApplication(
             L"AiCli.Desktop.MenuProbe_jw3zr00rmb0ym!App", arguments.c_str(),
             AO_NOERRORUI, &pid);
@@ -657,6 +798,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!island.Attach(owner, client)) throw std::runtime_error(
             "attach isolated terminal island: " + aicli::text::Utf8Text(island.LastError()));
         std::cout << "Attached isolated XAML island\n";
+        if (!interactive) TestXamlDiagnostics(owner, directory);
         std::unique_ptr<VisibleFixture> visible;
         if (!interactive && !headless_input) {
             visible = std::make_unique<VisibleFixture>(owner);
@@ -707,7 +849,22 @@ int wmain(int argc, wchar_t** argv) {
                 L"第二测试终端", owner, nullptr), "start second isolated shell");
             WaitForOutput(L"SECOND_ISOLATED_SESSION", "second terminal output did not become available");
             std::cout << "Second terminal output ready\n";
+            Require(island.StartOutput(L"service:probe", L"服务日志", owner), "create native service terminal");
+            island.SyncOutputLog(L"service:probe", L"POWER_SHELL_SERVICE\n\x1b[32m服务彩色输出\x1b[0m\n", L"run1");
+            WaitForOutput(L"服务彩色输出", "native terminal did not render service log");
+            island.SyncOutputLog(L"service:probe", L"POWER_SHELL_SERVICE\n\x1b[32m服务彩色输出\x1b[0m\nAPPENDED_LINE\n", L"run1");
+            WaitForOutput(L"APPENDED_LINE", "native terminal did not append service log");
+            Require(island.ReadEntireBuffer().find(L"PS C:") == std::wstring::npos, "service viewer launched a duplicate PowerShell");
+            island.Activate(L"first");island.Activate(L"service:probe");
+            Require(island.ReadEntireBuffer().find(L"APPENDED_LINE") != std::wstring::npos, "switch lost service output");
+            island.SyncOutputLog(L"service:probe", L"RESTARTED_SERVICE\n", L"run2");
+            Until([&]{return island.ReadEntireBuffer().find(L"RESTARTED_SERVICE") != std::wstring::npos;}, "native service restart output missing");
+            Require(island.ReadEntireBuffer().find(L"APPENDED_LINE") == std::wstring::npos, "native terminal retained previous service run");
+            island.Stop(L"service:probe");
+            std::cout << "Native service TermControl: VT output, append, switch preservation and restart passed\n";
+            if (switch_stress) TestSessionSwitching(owner);
             island.Activate(L"first");
+            island.SetVisible(true);
             TestFileDrop(owner);
             if (headless_input) {
                 TestMenuAvailability();
@@ -729,7 +886,8 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     } catch (const winrt::hresult_error& error) {
         if (clipboard_backup) (void)OleSetClipboard(clipboard_backup.get());
-        std::wcerr << error.message().c_str() << '\n';
+        std::cerr << "WinRT error 0x" << std::hex << static_cast<unsigned>(error.code().value) << " "
+            << aicli::text::Utf8Text(error.message().c_str()) << '\n';
         return 1;
     }
 }

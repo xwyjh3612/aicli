@@ -326,7 +326,8 @@ ConPtyConnectionBridge::ConPtyConnectionBridge(
     std::wstring startup_command,
     std::function<void(std::wstring_view)> output_observer,
     std::function<void(std::uint32_t, std::uint32_t)> resize_observer,
-    std::function<void(std::wstring_view)> input_observer) :
+    std::function<void(std::wstring_view)> input_observer,
+    bool direct_process, bool output_only, std::wstring startup_script) :
     working_directory_(std::move(working_directory)),
     startup_command_(std::move(startup_command)),
     output_observer_(std::move(output_observer)),
@@ -335,6 +336,11 @@ ConPtyConnectionBridge::ConPtyConnectionBridge(
     const auto runtime = aicli::app::PowerShellRuntimeInfo();
     shell_command_line_ = runtime.CommandLine();
     shell_is_powershell7_ = runtime.IsPowerShell7();
+    direct_process_=direct_process;
+    output_only_=output_only;
+    startup_script_=std::move(startup_script);
+    if(!startup_script_.empty()){shell_command_line_+=L" -ExecutionPolicy Bypass -File \""+startup_script_+L"\"";}
+    if(direct_process_){shell_command_line_=startup_command_;shell_is_powershell7_=false;}
     // Windows Terminal 1.24 uses grapheme-based width measurement by default.
     // Keeping ConPTY and TermControl on the same model prevents cursor drift
     // for CJK text, emoji and combining sequences.
@@ -370,6 +376,15 @@ void ConPtyConnectionBridge::Initialize(
 void ConPtyConnectionBridge::Start() {
     std::scoped_lock lock(lifecycle_mutex_);
     if (process_ || closing_) return;
+    if (output_only_) {
+        SetState(winrt::Microsoft::Terminal::TerminalConnection::ConnectionState::Connected);
+        if (output_pending_) {
+            auto log = std::move(output_log_), generation = std::move(output_generation_);
+            output_log_.clear(); output_generation_.clear(); output_pending_ = false;
+            SyncOutputLog(log, generation);
+        }
+        return;
+    }
 
     SetState(winrt::Microsoft::Terminal::TerminalConnection::ConnectionState::Connecting);
     if (!CreateProcessAttachedToConPty()) {
@@ -469,6 +484,7 @@ bool ConPtyConnectionBridge::CreateProcessAttachedToConPty() {
         aicli::app::ActivateWindowsPowerShellFallback()) {
         const auto fallback = aicli::app::PowerShellRuntimeInfo();
         shell_command_line_ = fallback.CommandLine();
+        if(!startup_script_.empty())shell_command_line_+=L" -ExecutionPolicy Bypass -File \""+startup_script_+L"\"";
         shell_is_powershell7_ = false;
         created = create_shell(shell_command_line_);
     }
@@ -524,6 +540,7 @@ bool ConPtyConnectionBridge::CreateProcessAttachedToConPty() {
 }
 
 std::wstring ConPtyConnectionBridge::BuildStartupInput() const {
+    if(direct_process_||!startup_script_.empty())return {};
     std::wstring input =
         L"$OutputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new();"
         L"[Console]::InputEncoding=[System.Text.UTF8Encoding]::new()\r";
@@ -543,7 +560,7 @@ void ConPtyConnectionBridge::WriteInput(winrt::array_view<const char16_t> data) 
 void ConPtyConnectionBridge::WriteInputInternal(
     winrt::array_view<const char16_t> data,
     bool observe_input) {
-    if (data.empty()) return;
+    if (data.empty() || output_only_) return;
     if (observe_input && input_observer_) {
         try {
             input_observer_(std::wstring_view{
@@ -748,7 +765,52 @@ void ConPtyConnectionBridge::Close() noexcept {
         CloseHandle(process_);
         process_ = nullptr;
     }
+    if (!startup_script_.empty()) {
+        std::error_code ignored;
+        std::filesystem::remove(startup_script_, ignored);
+    }
     SetState(winrt::Microsoft::Terminal::TerminalConnection::ConnectionState::Closed);
+}
+
+void ConPtyConnectionBridge::SyncOutputLog(std::wstring_view log, std::wstring_view generation) {
+    if (!output_only_ || closing_) return;
+    if (State() != winrt::Microsoft::Terminal::TerminalConnection::ConnectionState::Connected) {
+        output_log_ = log; output_generation_ = generation; output_pending_ = true;
+        return;
+    }
+    const bool reset = output_generation_ != generation;
+    if (!reset && output_log_ == log) return;
+    size_t consumed = 0;
+    if (!reset && log.starts_with(output_log_)) {
+        consumed = output_log_.size();
+    } else if (!reset && !output_log_.empty() && !log.empty()) {
+        // The API returns a bounded tail. Find its retained suffix so a long
+        // running service keeps scrollback and selection as that tail advances.
+        std::vector<size_t> prefix(log.size());
+        for (size_t i = 1, matched = 0; i < log.size(); ++i) {
+            while (matched && log[i] != log[matched]) matched = prefix[matched-1];
+            if (log[i] == log[matched]) ++matched;
+            prefix[i] = matched;
+        }
+        for (wchar_t value : output_log_) {
+            while (consumed && (consumed == log.size() || value != log[consumed])) consumed = prefix[consumed-1];
+            if (value == log[consumed]) ++consumed;
+        }
+    }
+    if (reset || (!consumed && !output_log_.empty())) {
+        display_pending_.clear();
+        EmitOutput(L"\x1b[0m\x1b[2J\x1b[3J\x1b[H");
+    }
+    // Pipe output normally uses LF. A terminal requires CRLF to return to
+    // column zero; keep existing CR/VT sequences and their colors intact.
+    std::wstring delta;
+    for (size_t i = consumed; i < log.size(); ++i) {
+        if (log[i] == L'\n' && (i == 0 || log[i-1] != L'\r')) delta += L'\r';
+        delta += log[i];
+    }
+    EmitOutput(delta);
+    output_log_ = log;
+    output_generation_ = generation;
 }
 
 void ConPtyConnectionBridge::EmitOutput(std::wstring_view output) noexcept {

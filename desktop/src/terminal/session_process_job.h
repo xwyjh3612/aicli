@@ -31,6 +31,13 @@ public:
     bool Assign(HANDLE suspended_process) noexcept {
         return handle_ && AssignProcessToJobObject(handle_, suspended_process);
     }
+    bool Empty() const noexcept {
+        if (!handle_) return true;
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+        return QueryInformationJobObject(handle_, JobObjectBasicAccountingInformation,
+                                        &accounting, sizeof(accounting), nullptr) &&
+               accounting.ActiveProcesses == 0;
+    }
 
     bool TerminateAndWait(DWORD timeout_ms = 5000) noexcept {
         if (!handle_) return true;

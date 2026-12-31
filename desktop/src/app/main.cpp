@@ -36,11 +36,15 @@
 #include "agent/terminal_stream_publisher.h"
 #include "app/application_activation.h"
 #include "app/auto_update.h"
+#include "app/diagnostics.h"
 #include "app/update_restart.h"
 #include "app/native_remote_bridge.h"
 #include "app/keep_awake.h"
 #include "app/powershell_runtime.h"
 #include "app/project_launcher.h"
+#include "services/service_manager.h"
+#include "services/local_service_tools.h"
+#include "ui/service_toolbar.h"
 #include "app/single_instance.h"
 #include "app/runtime_components.h"
 #include "core/models.h"
@@ -88,11 +92,12 @@ constexpr UINT WM_TERMINAL_DIRTY = WM_APP + 25;
 constexpr UINT WM_OPEN_SETTINGS = WM_APP + 26;
 constexpr UINT WM_AGENT_WORKING_STATE = WM_APP + 28;
 constexpr UINT WM_GIT_STATUS_READY = WM_APP + 29;
+constexpr UINT WM_SERVICE_CHANGED = WM_APP + 82;
+constexpr UINT WM_SERVICE_OUTPUT_LAYOUT = WM_APP + 83;
 constexpr int ID_PROJECT_LIST = 1001;
 constexpr int ID_NEW_PROJECT = 1004;
 constexpr int ID_SETTINGS = 1005;
 constexpr int ID_GROUP_DEFAULT = 1008;
-constexpr int ID_GROUP_ADD = 1009;
 constexpr int ID_BIND_PHONE = 1010;
 constexpr int ID_START_PROJECT = 1013;
 constexpr int ID_EDIT_PROJECT = 1014;
@@ -119,8 +124,6 @@ constexpr UINT_PTR kXamlIslandSubclassId = 0xA1C11;
 constexpr UINT_PTR kTerminalSnapshotTimerId = 2;
 constexpr UINT_PTR kProjectSpinnerTimerId = 3;
 constexpr UINT_PTR kGitSpinnerTimerId = 4;
-constexpr UINT_PTR kStatusClearTimerId = 5;
-constexpr UINT kStatusDisplayDurationMs = 15000;
 
 #ifdef AICLI_DEBUG_BUILD
 std::mutex g_working_detector_log_mutex;
@@ -223,7 +226,7 @@ struct GitStatusMessage {
 // Native TermControl/XAML Island session management lives in
 // terminal/xaml_island_adapter.*.
 
-HWND g_hwnd{}, g_list{}, g_status{}, g_new_project{}, g_settings{}, g_group{}, g_group_add{}, g_bind{}, g_devices{}, g_sidebar_title{}, g_search{};
+HWND g_hwnd{}, g_list{}, g_status{}, g_new_project{}, g_settings{}, g_group{}, g_bind{}, g_devices{}, g_sidebar_title{}, g_search{};
 HWND g_detail_title{}, g_detail_subtitle{}, g_detail_folder_label{}, g_detail_folder{},
      g_detail_command_label{}, g_detail_command{}, g_detail_note_label{}, g_detail_note{},
      g_detail_state{}, g_start_project{}, g_edit_project{}, g_open_project_folder{},
@@ -233,6 +236,11 @@ WNDPROC g_button_proc{}; HWND g_hover_button{};
 HFONT g_font{}, g_font_medium{}, g_font_small{}, g_font_header{}, g_font_header_icon{}, g_font_search{}, g_font_git{}, g_font_sidebar_title{}, g_font_project_list{}, g_font_modal_title{}, g_font_modal_subtitle{}, g_font_empty_state_icon{}, g_icon_font{}; XamlIslandAdapter g_island; WinRtComponentRegistry g_components;
 HFONT g_font_project_heading{},g_font_monospace{};
 aicli::DataStore g_store;
+std::unique_ptr<aicli::services::Manager> g_services;
+std::unique_ptr<aicli::services::LocalTools> g_service_tools;
+std::unique_ptr<aicli::ui::ServiceToolbar> g_service_toolbar;
+HWND g_service_bar{};
+std::filesystem::path ServiceToolsPath(){wchar_t path[32768]{};GetModuleFileNameW(nullptr,path,32768);return std::filesystem::path(path).parent_path()/L"aicli-service-tools.exe";}
 aicli::agent::RemoteAgent g_remote_agent;
 aicli::agent::ConversationBridge g_conversation_bridge(g_store,g_remote_agent);
 aicli::app::native_remote::UiCallbacks g_remote_ui;
@@ -414,7 +422,7 @@ HFONT CreateMainFont(int logical_height, int weight, const wchar_t* face,
 }
 
 void ApplyMainFontsToControls() {
-    for (HWND control : {g_group, g_group_add, g_bind, g_settings}) {
+    for (HWND control : {g_group, g_bind, g_settings}) {
         if (control) SendMessageW(control, WM_SETFONT,
                                   reinterpret_cast<WPARAM>(g_font_header), TRUE);
     }
@@ -502,13 +510,10 @@ void SetText(HWND h,const std::wstring& s){
 }
 
 void SetStatusText(const std::wstring& text) {
+    // Legacy initialization code still writes to this hidden diagnostic sink.
+    // The footer now has no transient notification control or clear timer.
     if (!g_status) return;
     SetText(g_status, text);
-    if (!g_hwnd) return;
-    KillTimer(g_hwnd, kStatusClearTimerId);
-    if (!text.empty()) {
-        SetTimer(g_hwnd, kStatusClearTimerId, kStatusDisplayDurationMs, nullptr);
-    }
 }
 
 void ShowPowerShellRuntimeNotice() {
@@ -748,10 +753,12 @@ void RefreshProjectDetails(bool force_git_refresh=false){
 bool InitializePersistentState() {
     std::wstring error;
     const std::filesystem::path database=std::filesystem::path(aicli::DefaultDataDirectory())/L"aicli.db";
+#ifndef AICLI_STANDALONE_TEST_BUILD
     if(!aicli::MigrateCurrentPackageData(database.parent_path(), &error)){
         MessageBoxW(nullptr,(L"旧版数据保护失败，已停止启动以避免创建空数据库。\n"+error).c_str(),L"AI CLI",MB_OK|MB_ICONERROR);
         return false;
     }
+#endif
     if(!g_store.Initialize(database.wstring(),&error)){
         MessageBoxW(nullptr,(L"SQLite 初始化失败："+error).c_str(),L"AI CLI",MB_OK|MB_ICONERROR);
         return false;
@@ -843,8 +850,6 @@ void Layout(){
     const auto S=[](int value){return ScaleUi(value);};
     const int headerButtonTop=S(5);
     const int headerButtonHeight=S(30);
-    MoveMainChild(g_group,S(168),headerButtonTop,S(170),headerButtonHeight);
-    MoveMainChild(g_group_add,S(344),headerButtonTop,S(30),headerButtonHeight);
     // Anchor the complete phone/settings cluster from the native caption
     // buttons and lay each control out sequentially. Clamping every button to
     // its own minimum X made the first two overlap on narrower/high-DPI
@@ -856,10 +861,21 @@ void Layout(){
     const int clusterRight=(int)r.right-captionReserve-S(8);
     const int settingsX=clusterRight-settingsWidth;
     const int bindX=settingsX-headerGap-bindWidth;
+    const int serviceX=std::min(S(344),std::max(S(198),bindX-headerGap-S(90)));
+    const int groupServiceGap=S(20);
+    bool serviceControlsMoved=MoveMainChild(g_group,S(168),headerButtonTop,std::max(S(24),serviceX-S(168)-groupServiceGap),headerButtonHeight);
+    const int serviceWidth=std::min(S(300),bindX-headerGap-serviceX);
+    if(g_service_bar){
+        const bool show=serviceWidth>=S(90);
+        ShowWindow(g_service_bar,show?SW_SHOW:SW_HIDE);
+        if(show)serviceControlsMoved|=MoveMainChild(g_service_bar,serviceX,headerButtonTop,serviceWidth,headerButtonHeight);
+        const int serviceIndex=SelectedProjectIndex();
+        g_service_toolbar->SetProject(serviceIndex>=0&&serviceIndex<(int)g_projects.size()?&g_projects[serviceIndex]:nullptr);
+    }
     const bool headerControlsMoved =
         MoveMainChild(g_bind,bindX,headerButtonTop,bindWidth,headerButtonHeight) |
         MoveMainChild(g_settings,settingsX,headerButtonTop,settingsWidth,headerButtonHeight);
-    if(headerControlsMoved){
+    if(headerControlsMoved||serviceControlsMoved){
         // During interactive horizontal resizing USER32 otherwise preserves
         // pixels from the controls' old positions.  The parent title bar is
         // custom-painted, so those copied pixels can survive as overlapping
@@ -888,7 +904,7 @@ void Layout(){
     MoveMainChild(g_new_project,left-sidebarInset-addButtonSize-S(3),addButtonTop,addButtonSize,addButtonSize);
     SetWindowPos(g_new_project,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
     const int footer_top=r.bottom-bottom;
-    g_footer_status.Layout(r,bottom);
+    g_footer_status.Layout(r,bottom,left-S(8));
     const int listTop=titleTop+titleHeight+titleBottomGap;
     MoveMainChild(g_list,sidebarInset,listTop,left-sidebarInset*2+S(2),
                   std::max(S(80),footer_top-listTop-sidebarInset));
@@ -901,6 +917,11 @@ void Layout(){
     const int terminalRightInset=IsZoomed(g_hwnd)?0:S(2);
     const LONG terminalRight=std::max<LONG>(left+1,r.right-terminalRightInset);
     RECT terminal{left,top,terminalRight,r.bottom-bottom};
+    if (g_service_toolbar) g_service_toolbar->LayoutOutput(terminal,
+        RECT{left,r.bottom-bottom,std::max<LONG>(left+1,g_footer_status.telemetry_left()-S(12)),r.bottom});
+    const bool showingOutput=g_service_toolbar&&g_service_toolbar->ShowingOutput();
+    const auto localCommand=g_service_toolbar?g_service_toolbar->ActiveTerminal():std::string{};
+    const bool showingLocal=!localCommand.empty()&&g_island.HasSession(WideText(localCommand));
     const int selectedIndex=SelectedProjectIndex();
     const bool selectedRunning=selectedIndex>=0&&selectedIndex<(int)g_projects.size()&&
         g_island.HasSession(g_projects[selectedIndex].id);
@@ -909,10 +930,11 @@ void Layout(){
         // Layout is called frequently for text/status updates.  Do not steal
         // focus from the native terminal or trigger a TUI repaint when the
         // selected session has not actually changed.
-        g_island.Activate(selectedProject.id,false);
+        if(!showingLocal)g_island.Activate(selectedProject.id,false);
     }
-    const bool showingTerminal=selectedRunning;
-    const bool showingNative=showingTerminal&&g_island.Active();
+    const bool showingTerminal=selectedRunning||showingOutput||showingLocal;
+    const bool showingNative=(showingLocal||(selectedRunning&&!showingOutput))&&g_island.Active();
+    if(showingLocal)g_island.Activate(WideText(localCommand),false);
     const bool emptyProjects=g_projects.empty();
     const bool noProjectSelection=NoProjectSelection();
     const RECT previousEmptyStateIcon=g_empty_state_icon;
@@ -1019,9 +1041,6 @@ void Layout(){
     // The central surface is always the real Windows Terminal control.  Do
     // not create a second EDIT-based command line or a text-output fallback:
     // keyboard focus, shortcuts, selection and scrolling must stay native.
-    const int statusLeft=g_footer_status.git_bounds().right+S(12);
-    MoveMainChild(g_status,statusLeft,r.bottom-bottom+S(6),
-                  std::max(0,g_footer_status.telemetry_left()-statusLeft-S(8)),S(20));
     if(g_island.Window()){
         if(showingNative)g_island.Resize(terminal);
         // Modal windows are now separate owned popups.  Keep the real
@@ -1059,6 +1078,7 @@ void DeleteProject(){
         g_island.Stop(project.id);
     }
     g_terminal_streams.RemoveSession(project.id);
+    if(g_services)g_services->Request({{"action","stop_project"},{"project_id",Utf8Text(project.id)}});
     g_store.DeleteProject(project.id);
     g_projects.erase(g_projects.begin()+index);
     RefreshProjectList();
@@ -1069,6 +1089,15 @@ void DeleteProject(){
 #include "ui/internal/group_dropdown_section.inl"
 #include "ui/internal/project_context_menu_section.inl"
 bool StartCommandSession(const std::wstring& cmd,const std::wstring& cwd,const std::wstring& title,const std::wstring& sessionAgent,const std::wstring& project_id){
+    std::filesystem::path startupScript;
+    try{
+        const auto launchCommand=g_service_tools&&sessionAgent==L"Codex"
+            ?aicli::services::WithCodexTools(cmd,project_id,ServiceToolsPath()):cmd;
+        startupScript=aicli::services::PrepareAiStartupScript(launchCommand,cwd);
+    }catch(const std::exception& error){
+        MessageBoxW(g_hwnd,WideText(error.what()).c_str(),L"无法准备 AI 终端",MB_OK|MB_ICONERROR);
+        return false;
+    }
     SetProjectWorkingState(project_id,false);
     g_terminal_streams.BeginSession(project_id);
     const auto workingProtocol=
@@ -1109,7 +1138,7 @@ bool StartCommandSession(const std::wstring& cmd,const std::wstring& cwd,const s
                LogWorkingDetector(project_id,L"input",
                                   TerminalChunkSummary(input));
                workingDetector->ObserveInput(input);
-           })){
+           },false,startupScript.wstring())){
         if (aicli::app::PowerShellRuntimeInfo().IsPowerShell7())
             SetStatusText(L"");
         else
@@ -1117,6 +1146,7 @@ bool StartCommandSession(const std::wstring& cmd,const std::wstring& cwd,const s
         Layout();
         return true;
     }
+    if(!startupScript.empty()){std::error_code ignored;std::filesystem::remove(startupScript,ignored);}
     const std::wstring error=g_island.LastError().empty()?L"无法创建原生终端控件":g_island.LastError();
     g_terminal_streams.RemoveSession(project_id);
     SetText(g_detail_state,L"状态: 启动失败");
@@ -1137,7 +1167,8 @@ void StartSession(bool restart=false,bool record_usage=true){
         g_island.Stop(project.id);
     }
     const std::wstring sessionAgent=project.type;
-    const std::wstring cmd=aicli::terminal::EnsureCodexInlineScrollback(sessionAgent,project.command.empty()?aicli::project_configuration::DefaultCommand(g_project_types,sessionAgent):project.command);
+    std::wstring cmd=aicli::terminal::EnsureCodexInlineScrollback(sessionAgent,project.command.empty()?aicli::project_configuration::DefaultCommand(g_project_types,sessionAgent):project.command);
+    if(g_service_tools&&sessionAgent!=L"Codex")cmd=aicli::services::WithAiTools(std::move(cmd),sessionAgent,project.id,ServiceToolsPath());
     if(StartCommandSession(cmd,project.folder,project.name,sessionAgent,project.id)){
         project.status=L"running";
         g_store.UpdateProjectStatus(project.id,L"running");
@@ -1392,8 +1423,37 @@ LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
     if (aicli::app::native_remote::HandleMessage(
             m, l, g_remote_ui, g_store, g_conversation_bridge)) return 0;
     switch(m){
+    case WM_SERVICE_CHANGED:if(g_service_toolbar)g_service_toolbar->Refresh();return 0;
+    case WM_SERVICE_OUTPUT_LAYOUT:Layout();
+        if(g_service_toolbar){
+            const auto local=g_service_toolbar->ActiveTerminal();
+            if(!local.empty())g_island.Activate(WideText(local));
+            else if(!g_service_toolbar->ShowingOutput()){const int index=SelectedProjectIndex();if(index>=0&&index<(int)g_projects.size())g_island.Activate(g_projects[index].id);}
+        }
+        return 0;
     case WM_CREATE:{g_hwnd=h;if(g_taskbar_button_created_message)ChangeWindowMessageFilterEx(h,g_taskbar_button_created_message,MSGFLT_ALLOW,nullptr);g_taskbar_working_indicator.Attach(h);g_footer_status.Attach(h);g_terminal_snapshots.Attach(h,WM_TERMINAL_DIRTY);g_layout_metrics=aicli::ui::LayoutMetrics::ForWindow(h);RecreateMainFontsForDpi();
-        g_group=CreateWindowW(L"BUTTON",aicli::project_views::Label(g_group_name).c_str(),WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON|BS_OWNERDRAW,168,8,170,32,h,(HMENU)(INT_PTR)ID_GROUP_DEFAULT,GetModuleHandleW(nullptr),nullptr);g_group_add=CreateWindowW(L"BUTTON",L"+",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON|BS_OWNERDRAW,344,8,30,32,h,(HMENU)(INT_PTR)ID_GROUP_ADD,GetModuleHandleW(nullptr),nullptr);g_bind=CreateWindowW(L"BUTTON",L"绑定手机",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON|BS_OWNERDRAW,381,8,100,32,h,(HMENU)(INT_PTR)ID_BIND_PHONE,GetModuleHandleW(nullptr),nullptr);g_new_project=CreateWindowW(L"BUTTON",L"\xE710",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON|BS_OWNERDRAW,8,55,34,30,h,(HMENU)(INT_PTR)ID_NEW_PROJECT,GetModuleHandleW(nullptr),nullptr);g_settings=CreateWindowW(L"BUTTON",L"设置",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON|BS_OWNERDRAW,1000,8,70,32,h,(HMENU)(INT_PTR)ID_SETTINGS,GetModuleHandleW(nullptr),nullptr);HWND controls[]={g_group,g_group_add,g_bind,g_new_project,g_settings};for(HWND b:controls){SendMessageW(b,WM_SETFONT,(WPARAM)(b==g_new_project?g_font:g_font_header),TRUE);EnableButtonHover(b);}
+        g_services=std::make_unique<aicli::services::Manager>(g_store,ServiceToolsPath(),std::filesystem::path(aicli::DefaultDataDirectory())/L"services");
+        g_service_tools=std::make_unique<aicli::services::LocalTools>();
+        if(!g_service_tools->Start(*g_services,[h]{PostMessageW(h,WM_SERVICE_CHANGED,0,0);}))g_service_tools.reset();
+        g_service_toolbar=std::make_unique<aicli::ui::ServiceToolbar>(*g_services,[]{return g_theme;});
+        g_service_bar=g_service_toolbar->Attach(h);
+        g_service_toolbar->EnableOutput([h]{PostMessageW(h,WM_SERVICE_OUTPUT_LAYOUT,0,0);},
+            [h](const std::string &id){
+                if(aicli::update::IsInstalling())return false;
+                const int index=SelectedProjectIndex();if(index<0||index>=(int)g_projects.size())return false;
+                const auto &project=g_projects[index];
+                const auto command=aicli::app::PowerShellRuntimeInfo().CommandLine();
+                if(g_island.Start(WideText(id),command,project.folder,L"本地",h,nullptr,{},{},{},true))return true;
+                MessageBoxW(h,g_island.LastError().c_str(),L"无法打开本地终端",MB_OK|MB_ICONWARNING);return false;
+            },[](const std::string &id){g_island.Stop(WideText(id));},
+            { [h](const std::string &id,const std::wstring &name){
+                if(g_island.HasSession(WideText(id)))return true;
+                if(g_island.StartOutput(WideText(id),name,h))return true;
+                MessageBoxW(h,g_island.LastError().c_str(),L"无法打开服务终端",MB_OK|MB_ICONWARNING);return false;
+              },
+              [](const std::string &id,const std::wstring &log,const std::wstring &generation){g_island.SyncOutputLog(WideText(id),log,generation);},
+              [](const std::string &id){g_island.Stop(WideText(id));} });
+        g_group=CreateWindowW(L"BUTTON",aicli::project_views::Label(g_group_name).c_str(),WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON|BS_OWNERDRAW,168,8,170,32,h,(HMENU)(INT_PTR)ID_GROUP_DEFAULT,GetModuleHandleW(nullptr),nullptr);g_bind=CreateWindowW(L"BUTTON",L"绑定手机",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON|BS_OWNERDRAW,381,8,100,32,h,(HMENU)(INT_PTR)ID_BIND_PHONE,GetModuleHandleW(nullptr),nullptr);g_new_project=CreateWindowW(L"BUTTON",L"\xE710",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON|BS_OWNERDRAW,8,55,34,30,h,(HMENU)(INT_PTR)ID_NEW_PROJECT,GetModuleHandleW(nullptr),nullptr);g_settings=CreateWindowW(L"BUTTON",L"设置",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON|BS_OWNERDRAW,1000,8,70,32,h,(HMENU)(INT_PTR)ID_SETTINGS,GetModuleHandleW(nullptr),nullptr);HWND controls[]={g_group,g_bind,g_new_project,g_settings};for(HWND b:controls){SendMessageW(b,WM_SETFONT,(WPARAM)(b==g_new_project?g_font:g_font_header),TRUE);EnableButtonHover(b);}
         g_sidebar_title=CreateWindowW(L"STATIC",L"项目列表",WS_CHILD|WS_VISIBLE|SS_LEFT|SS_CENTERIMAGE,0,0,0,0,h,nullptr,GetModuleHandleW(nullptr),nullptr);SendMessageW(g_sidebar_title,WM_SETFONT,(WPARAM)g_font_sidebar_title,TRUE);g_search=aicli::ui::CreateStyledInput(h,ID_SEARCH_PROJECTS,g_font_search,L"输入项目名、路径或备注搜索");aicli::ui::SetStyledInputLeadingIcon(g_search,L"\xE721");aicli::ui::SetStyledInputTheme(g_search,SearchInputPalette());aicli::ui::SetStyledInputFocusBorderOnly(g_search);aicli::ui::SetStyledInputParentFrame(g_search,true,2);
         g_list=aicli::ui::CreateProjectListView(
             h,ID_PROJECT_LIST,GetModuleHandleW(nullptr));
@@ -1426,7 +1486,7 @@ LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
         for(HWND b:{g_start_project,g_edit_project,g_open_project_folder})EnableButtonHover(b);
         g_detail_tooltip=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,h,nullptr,GetModuleHandleW(nullptr),nullptr);
         if(g_detail_tooltip){for(auto entry:{std::pair<HWND,const wchar_t*>{g_edit_project,L"编辑项目"},{g_open_project_folder,L"打开项目文件夹"}}){TOOLINFOW tool{sizeof(tool)};tool.uFlags=TTF_IDISHWND|TTF_SUBCLASS;tool.hwnd=h;tool.uId=reinterpret_cast<UINT_PTR>(entry.first);tool.lpszText=const_cast<LPWSTR>(entry.second);SendMessageW(g_detail_tooltip,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&tool));}}
-        g_status=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE,0,0,0,0,h,(HMENU)(INT_PTR)ID_SETTINGS,GetModuleHandleW(nullptr),nullptr);ApplyMainFontsToControls();
+        g_status=CreateWindowW(L"STATIC",L"",WS_CHILD,0,0,1,1,h,nullptr,GetModuleHandleW(nullptr),nullptr);ApplyMainFontsToControls();
         g_island.Attach(h,RECT{250,60,500,400});g_island.SetTheme(g_light_theme);RefreshProjectDetails();ExtendCustomTitleBar(h);SetWindowPos(h,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);Layout();ConfigureRemoteAgent();UpdateHeaderTelemetry();ShowPowerShellRuntimeNotice();SetTimer(h,1,2000,nullptr);PostMessageW(h,WM_RESTORE_LAST_SESSION,0,0);return 0;}
     case WM_ACTIVATE:
         // An owned modal surface becomes the thread's active window while it
@@ -1497,7 +1557,7 @@ LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
                      RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
         return 0;
     case WM_TERMINAL_DIRTY:g_terminal_snapshots.MarkDirtyMessageHandled();if(!g_terminal_snapshot_timer_active){SetTimer(h,kTerminalSnapshotTimerId,200,nullptr);g_terminal_snapshot_timer_active=true;}return 0;
-    case WM_TIMER:if(g_footer_status.HandleTimer(w))return 0;if(w==1){RefreshGitStatus();UpdateHeaderTelemetry();return 0;}if(w==kStatusClearTimerId){KillTimer(h,kStatusClearTimerId);SetText(g_status,L"");return 0;}if(w==kTerminalSnapshotTimerId){if(g_terminal_snapshots.TakeDirty())g_terminal_snapshots.Publish(g_island,g_conversation_bridge,g_terminal_streams);else{KillTimer(h,kTerminalSnapshotTimerId);g_terminal_snapshot_timer_active=false;}return 0;}if(w==kProjectSpinnerTimerId){g_project_spinner_angle=std::fmod(g_project_spinner_angle+18.0f,360.0f);g_project_idle_pulse_angle=std::fmod(g_project_idle_pulse_angle+9.0f,360.0f);if(!InvalidateWorkingProjectRows())StopProjectSpinnerTimer();return 0;}if(w==kGitSpinnerTimerId){if(!g_footer_status.AdvanceRepositorySpinner())KillTimer(h,kGitSpinnerTimerId);return 0;}break;
+    case WM_TIMER:if(g_footer_status.HandleTimer(w))return 0;if(w==1){RefreshGitStatus();UpdateHeaderTelemetry();return 0;}if(w==kTerminalSnapshotTimerId){if(g_terminal_snapshots.TakeDirty())g_terminal_snapshots.Publish(g_island,g_conversation_bridge,g_terminal_streams);else{KillTimer(h,kTerminalSnapshotTimerId);g_terminal_snapshot_timer_active=false;}return 0;}if(w==kProjectSpinnerTimerId){g_project_spinner_angle=std::fmod(g_project_spinner_angle+18.0f,360.0f);g_project_idle_pulse_angle=std::fmod(g_project_idle_pulse_angle+9.0f,360.0f);if(!InvalidateWorkingProjectRows())StopProjectSpinnerTimer();return 0;}if(w==kGitSpinnerTimerId){if(!g_footer_status.AdvanceRepositorySpinner())KillTimer(h,kGitSpinnerTimerId);return 0;}break;
     case WM_GETMINMAXINFO:{auto* info=(MINMAXINFO*)l;const auto metrics=aicli::ui::LayoutMetrics::ForWindow(h);info->ptMinTrackSize.x=metrics.Scale(900);info->ptMinTrackSize.y=metrics.Scale(600);return 0;}
     case WM_ERASEBKGND: return 1;
     case WM_CONTEXTMENU: if((HWND)w==g_list){ShowProjectContextMenu(h,l);return 0;} break;
@@ -1570,7 +1630,6 @@ LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
             return 0;
         }
         if(id==ID_GROUP_DEFAULT){ShowGroupDropdown();return 0;}
-        if(id==ID_GROUP_ADD){CreateGroupFromHeader();Layout();return 0;}
         return 0;
     }
     case WM_CLOSE: {
@@ -1583,8 +1642,9 @@ LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
         const wchar_t* prompt=hasRunningSession
             ?L"确定要关闭 AiCli 吗？\n\n当前正在运行的终端会话将同时结束。"
             :L"确定要关闭 AiCli 吗？";
+        const std::wstring servicePrompt=std::wstring(prompt)+L"\n\n由 AiCli 启动的项目服务也会停止。";
         const int answer=MessageBoxW(
-            h,prompt,L"确认关闭",
+            h,servicePrompt.c_str(),L"确认关闭",
             MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2|MB_APPLMODAL);
         g_close_confirmation_open=false;
         if(answer==IDYES)DestroyWindow(h);
@@ -1611,6 +1671,7 @@ LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
         if(g_settings)InvalidateRect(g_settings,nullptr,FALSE);
         return 0;
     case WM_RESTORE_LAST_SESSION:
+        if(g_services)g_services->Request({{"action","restore"},{"version",Utf8Text(AICLI_VERSION)}});
         if(g_update_restart_plan){
             auto plan=std::move(*g_update_restart_plan);
             g_update_restart_plan.reset();
@@ -1619,8 +1680,9 @@ LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
                 const int index=ProjectIndexById(id);
                 if(index<0)continue;
                 auto& project=g_projects[index];
-                const auto cmd=aicli::terminal::EnsureCodexInlineScrollback(project.type,
+                auto cmd=aicli::terminal::EnsureCodexInlineScrollback(project.type,
                     project.command.empty()?aicli::project_configuration::DefaultCommand(g_project_types,project.type):project.command);
+                if(g_service_tools&&project.type!=L"Codex")cmd=aicli::services::WithAiTools(std::move(cmd),project.type,project.id,ServiceToolsPath());
                 if(StartCommandSession(cmd,project.folder,project.name,project.type,project.id)){
                     project.status=L"running";
                     g_store.UpdateProjectStatus(project.id,project.status);
@@ -1741,6 +1803,14 @@ int WINAPI wWinMain(HINSTANCE instance,
         winrt::uninit_apartment();
         return 1;
     }
+#ifdef AICLI_STANDALONE_TEST_BUILD
+    aicli::diagnostics::Start(std::filesystem::path(aicli::DefaultDataDirectory())/L"diagnostics");
+#else
+    aicli::diagnostics::Start();
+#endif
+    struct DiagnosticScope {
+        ~DiagnosticScope() { aicli::diagnostics::Stop(); }
+    } diagnostic_scope;
     if (!InitializePersistentState()) {
         winrt::uninit_apartment();
         return 1;
@@ -1807,9 +1877,10 @@ int WINAPI wWinMain(HINSTANCE instance,
             plan.group=g_group_name;
             for(const auto& project:g_projects)
                 if(g_island.HasSession(project.id))plan.projects.push_back(project.id);
+            if(g_services && !g_services->Request({{"action","checkpoint"},{"version",Utf8Text(version)}}).value("ok",false))return false;
             return aicli::update::SaveRestartPlan(g_store,version,plan);
         },
-        []{aicli::update::CancelRestartPlan(g_store);}
+        []{aicli::update::CancelRestartPlan(g_store);if(g_services)g_services->Request({{"action","cancel_checkpoint"}});}
     });
 
     MSG message{};
@@ -1817,13 +1888,18 @@ int WINAPI wWinMain(HINSTANCE instance,
         if(aicli::update::IsInstalling() && message.message>=WM_KEYFIRST && message.message<=WM_KEYLAST &&
            (message.hwnd==g_island.Window() || IsChild(g_island.Window(),message.hwnd)))continue;
         if (g_island.PreTranslateMessage(message)) continue;
+
+        if (g_service_toolbar && g_service_toolbar->PreTranslateMessage(message)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
 
+    g_service_toolbar.reset();g_service_bar=nullptr;
     aicli::update::Stop();
+    g_service_tools.reset();g_services.reset();
     g_store.Close();
     g_island.Shutdown();
+
     g_components.Shutdown();
     winrt::uninit_apartment();
     return 0;

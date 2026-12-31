@@ -1,4 +1,5 @@
 #include "app/native_remote_bridge.h"
+#include "app/diagnostics.h"
 #include "agent/remote_agent.h"
 #include "agent/conversation_bridge.h"
 #include "agent/terminal_stream_publisher.h"
@@ -152,7 +153,9 @@ bool HandleMessage(UINT message, LPARAM payload, const UiCallbacks &ui, DataStor
         if (!envelope || !*envelope)
             return true;
         const auto request = *envelope;
+        diagnostics::Breadcrumb(L"remote.input.begin", request->project_id, request->input.size());
         auto complete = [&](bool accepted, const std::wstring &error = {}) {
+            diagnostics::Breadcrumb(L"remote.input.end", request->project_id, accepted, request->cancelled);
             request->accepted = accepted;
             request->error = error;
             SetEvent(request->completed);
@@ -167,6 +170,7 @@ bool HandleMessage(UINT message, LPARAM payload, const UiCallbacks &ui, DataStor
             complete(false, L"项目或会话不存在");
             return true;
         }
+        diagnostics::Breadcrumb(L"remote.input.selected", request->project_id);
         if (!ui.has_session(request->project_id))
             ui.start_session(false);
         if (request->cancelled)

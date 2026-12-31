@@ -149,7 +149,11 @@ void PaintMainWindow(HDC target_dc,
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, chrome.Text(theme));
     SelectObject(dc, medium_font);
+#ifdef AICLI_STANDALONE_TEST_BUILD
+    TextOutW(dc, metrics.Scale(48), metrics.Scale(10), L"AiCli 测试", 8);
+#else
     TextOutW(dc, metrics.Scale(48), metrics.Scale(10), L"AiCli", 5);
+#endif
 
     ThemePalette footer_theme = theme;
     footer_theme.panel = theme.titlebar;

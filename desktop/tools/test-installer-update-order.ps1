@@ -1,7 +1,9 @@
-param([string]$ProbeExecutable = '')
+param([string]$ProbeExecutable = '', [switch]$ManualRestart)
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSEdition -eq 'Core') {
-    & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -ProbeExecutable $ProbeExecutable
+    $forwarded = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-ProbeExecutable', $ProbeExecutable)
+    if ($ManualRestart) { $forwarded += '-ManualRestart' }
+    & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @forwarded
     exit $LASTEXITCODE
 }
 
@@ -67,18 +69,29 @@ try {
     if ($LASTEXITCODE) { throw 'Could not compile the installer fixture.' }
     $log = Join-Path $root 'setup.log'
     $arguments = '/SILENT /NOCANCEL /NORESTART /SP- /SUPPRESSMSGBOXES /AICLIUPDATE /DIR="' + $installed + '" /LOG="' + $log + '"'
+    if ($ManualRestart) { $arguments = $arguments.Replace(' /AICLIUPDATE', '') }
     $setup = Start-Process -FilePath (Join-Path $root 'update-order-probe.exe') -ArgumentList $arguments -WindowStyle Hidden -PassThru
     if (!$setup.WaitForExit(60000)) { throw 'Installer fixture did not exit in time.' }
     if ($setup.ExitCode -ne 0) { throw "Installer fixture failed: $($setup.ExitCode). See $log" }
+    if ($ManualRestart) {
+        if ((Get-AppxPackage -Name $identity).Version -ne [version]'9.0.0.2') { throw 'New version was not registered before manual launch.' }
+        if (@(Get-Content -LiteralPath $report).Count -ne 1) { throw 'Silent manual installation unexpectedly reopened the probe.' }
+        $launch = Start-Process -FilePath (Join-Path $installed 'aicli.exe') -WindowStyle Hidden -PassThru
+        if (!$launch.WaitForExit(10000) -or $launch.ExitCode -ne 0) { throw 'Manual launch did not activate the registered new version.' }
+    }
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     while ([DateTime]::UtcNow -lt $deadline -and !(Get-Content -LiteralPath $report | Select-String '^9\.0\.0\.2 ')) { Start-Sleep -Milliseconds 100 }
     $starts = @(Get-Content -LiteralPath $report)
-    if ($starts.Count -ne 2 -or $starts[1] -notmatch '^9\.0\.0\.2 ') { throw 'Expected one automatic restart using the registered new version.' }
+    if ($starts.Count -ne 2 -or $starts[1] -notmatch '^9\.0\.0\.2 ') { throw 'Expected one restart using the registered new version.' }
     if ((Get-AppxPackage -Name $identity).Version -ne [version]'9.0.0.2') { throw 'Windows did not register the new package version.' }
     if ([IO.File]::ReadAllText($sentinel) -ne 'user data must survive upgrade') { throw 'Probe data changed during upgrade.' }
     $content = [IO.File]::ReadAllText($log)
-    if ($content -notmatch 'Package registration succeeded; reopening AiCli after setup completed' -or $content -match 'raised an exception') { throw 'Unexpected installer lifecycle.' }
-    Write-Host 'Verified real silent upgrade: close old package, register new version, then reopen once; probe data preserved.'
+    if ($content -match 'raised an exception' -or (!$ManualRestart -and $content -notmatch 'Package registration succeeded; reopening AiCli after setup completed')) { throw 'Unexpected installer lifecycle.' }
+    if ($ManualRestart) {
+        Write-Host 'Verified manual upgrade: close old package, cover existing files, register new version, manually open physical EXE; data preserved.'
+    } else {
+        Write-Host 'Verified real silent upgrade: close old package, register new version, then reopen once; probe data preserved.'
+    }
 
     # A failed registration must not trigger the ssDone automatic restart.
     [IO.File]::WriteAllText((Join-Path $root 'install-package.ps1'), 'exit 1', $utf8)

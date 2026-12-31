@@ -974,6 +974,12 @@ std::wstring DataStore::LastError() const {
 }
 
 std::wstring DefaultDataDirectory() {
+#ifdef AICLI_STANDALONE_TEST_BUILD
+    wchar_t executable[32768]{};
+    if (!GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable))))
+        throw std::runtime_error("Cannot locate standalone test data directory");
+    return (std::filesystem::path(executable).parent_path() / L"test-data").wstring();
+#endif
 #ifdef AICLI_DATA_DIRECTORY_OVERRIDE
     return AICLI_DATA_DIRECTORY_OVERRIDE;
 #endif

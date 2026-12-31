@@ -59,6 +59,7 @@ aicli_shared_dependency(terminalWinrt AICLI_TERMINAL_WINRT_ROOT)
 aicli_shared_dependency(qt AICLI_QT_ROOT)
 
 option(AICLI_SKIP_PACKAGED_ACTIVATION "Run the desktop executable directly for local UI smoke tests" OFF)
+option(AICLI_STANDALONE_TEST_BUILD "Isolated portable native test build" OFF)
 option(AICLI_USE_QT_UI "Build the Qt desktop UI instead of the legacy Win32 UI" ON)
 set(AICLI_DATA_DIRECTORY_OVERRIDE "" CACHE STRING
     "Optional fixed data directory for isolated desktop integration tests")
@@ -159,6 +160,12 @@ else()
     )
     list(APPEND AICLI_COMMON_SOURCES
         src/app/auto_update.cpp
+        src/app/diagnostics.cpp
+        src/services/service_manager.cpp
+        src/services/local_service_tools.cpp
+        src/ui/service_toolbar.cpp
+        src/ui/service_panel_controls.cpp
+        src/ui/service_output_panel.cpp
         src/app/update_restart.cpp
         src/app/native_remote_bridge.cpp
         src/features/project_configuration.cpp
@@ -216,6 +223,9 @@ target_include_directories(aicli_update_manifest_tests PRIVATE
 add_executable(aicli_keep_awake_tests tests/keep_awake_tests.cpp)
 target_include_directories(aicli_keep_awake_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 if (NOT AICLI_USE_QT_UI)
+    if (AICLI_STANDALONE_TEST_BUILD)
+        target_compile_definitions(aicli PRIVATE AICLI_STANDALONE_TEST_BUILD=1)
+    endif()
     add_executable(aicli_session_process_tests tests/session_process_tests.cpp
         src/terminal/conpty_connection_bridge.cpp src/app/powershell_runtime.cpp)
     target_include_directories(aicli_session_process_tests PRIVATE
@@ -422,7 +432,49 @@ target_link_libraries(aicli PRIVATE
 )
 
 if (NOT AICLI_USE_QT_UI)
-    target_link_libraries(aicli PRIVATE winhttp bcrypt)
+    target_link_libraries(aicli PRIVATE winhttp bcrypt oleaut32)
+    add_executable(aicli-service-tools src/services/service_tool_main.cpp
+        src/services/local_service_tools.cpp src/services/service_manager.cpp
+        src/app/powershell_runtime.cpp src/core/text_utils.cpp src/data/data_store.cpp)
+    target_include_directories(aicli-service-tools PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${AICLI_NLOHMANN_ROOT}")
+    target_compile_definitions(aicli-service-tools PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    if (AICLI_STANDALONE_TEST_BUILD)
+        target_compile_definitions(aicli-service-tools PRIVATE AICLI_STANDALONE_TEST_BUILD=1)
+    endif()
+    target_link_libraries(aicli-service-tools PRIVATE winhttp ws2_32 advapi32 crypt32 shell32 ole32 winsqlite3)
+    if(MSVC)
+        target_compile_options(aicli-service-tools PRIVATE /W4 /EHsc /utf-8)
+    endif()
+    add_dependencies(aicli aicli-service-tools)
+    add_executable(aicli_service_tests tests/service_tests.cpp
+        src/services/service_manager.cpp src/services/local_service_tools.cpp
+        src/app/powershell_runtime.cpp src/core/text_utils.cpp src/data/data_store.cpp
+        src/ui/service_toolbar.cpp src/ui/service_panel_controls.cpp src/ui/service_output_panel.cpp src/ui/overlay_scrollbar.cpp src/ui/rounded_context_menu.cpp src/ui/drawing_utils.cpp src/ui/theme.cpp)
+    target_include_directories(aicli_service_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${AICLI_NLOHMANN_ROOT}")
+    target_compile_definitions(aicli_service_tests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    if (AICLI_STANDALONE_TEST_BUILD)
+        target_compile_definitions(aicli_service_tests PRIVATE AICLI_STANDALONE_TEST_BUILD=1)
+    endif()
+    target_link_libraries(aicli_service_tests PRIVATE winhttp ws2_32 advapi32 crypt32 shell32 ole32 winsqlite3 comctl32 gdiplus dwmapi msimg32)
+    add_dependencies(aicli_service_tests aicli-service-tools)
+    if(MSVC)
+        target_compile_options(aicli_service_tests PRIVATE /W4 /EHsc /utf-8)
+    endif()
+    if (MSVC)
+        # Preserve matching native symbols for diagnostic module offsets.
+        target_compile_options(aicli PRIVATE "$<$<CONFIG:Release>:/Zi>")
+        target_link_options(aicli PRIVATE "$<$<CONFIG:Release>:/DEBUG:FULL>"
+            "$<$<CONFIG:Release>:/OPT:REF>" "$<$<CONFIG:Release>:/OPT:ICF>")
+    endif()
+    add_executable(aicli_diagnostics_tests tests/diagnostics_tests.cpp src/app/diagnostics.cpp)
+    target_include_directories(aicli_diagnostics_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_compile_definitions(aicli_diagnostics_tests PRIVATE
+        UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(aicli_diagnostics_tests PRIVATE shell32 ole32 oleaut32 runtimeobject)
+    if (MSVC)
+        target_compile_options(aicli_diagnostics_tests PRIVATE /W4 /EHsc /utf-8)
+    endif()
     add_executable(aicli_native_module_tests
         tests/native_module_tests.cpp
         ${AICLI_NATIVE_DIALOG_SOURCES}
@@ -432,6 +484,7 @@ if (NOT AICLI_USE_QT_UI)
         src/ui/overlay_scrollbar.cpp
         src/ui/rounded_select_popup.cpp
         src/app/native_remote_bridge.cpp
+        src/app/diagnostics.cpp
         src/app/auto_update.cpp
         src/app/update_manifest.cpp
         src/app/powershell_runtime.cpp
@@ -456,12 +509,13 @@ if (NOT AICLI_USE_QT_UI)
         src/terminal/terminal_working_detector.cpp
         src/terminal/conpty_connection_bridge.cpp
         src/app/runtime_components.cpp src/app/powershell_runtime.cpp
+        src/app/diagnostics.cpp
         src/core/text_utils.cpp src/ui/rounded_context_menu.cpp
         src/ui/drawing_utils.cpp src/ui/theme.cpp)
     target_include_directories(aicli_terminal_context_menu_tests PRIVATE ${AICLI_APP_INCLUDES})
     target_link_libraries(aicli_terminal_context_menu_tests PRIVATE ${AICLI_APP_LIBRARIES})
     target_compile_definitions(aicli_terminal_context_menu_tests PRIVATE
-        UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+        AICLI_TERMINAL_TESTING UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     set_target_properties(aicli_terminal_context_menu_tests PROPERTIES OUTPUT_NAME aicli
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/terminal-menu-tests/$<CONFIG>")
     # Installer builds set a global Release output directory. CMake initializes

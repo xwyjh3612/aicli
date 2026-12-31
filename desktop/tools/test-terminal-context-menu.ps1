@@ -2,7 +2,8 @@ param(
     [string]$Output = (Join-Path $PSScriptRoot '..\build\terminal-menu-tests\Debug'),
     [switch]$Interactive,
     [switch]$Codex,
-    [switch]$Headless
+    [switch]$Headless,
+    [switch]$SwitchStress
 )
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSEdition -eq 'Core') {
@@ -10,6 +11,7 @@ if ($PSVersionTable.PSEdition -eq 'Core') {
     if ($Interactive) { $parameters += '-Interactive' }
     if ($Codex) { $parameters += '-Codex' }
     if ($Headless) { $parameters += '-Headless' }
+    if ($SwitchStress) { $parameters += '-SwitchStress' }
     & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @parameters
     exit $LASTEXITCODE
 }
@@ -36,6 +38,7 @@ try {
     if ($Interactive) { $parameters += '--interactive' }
     if ($Codex) { $parameters += '--codex' }
     if ($Headless) { $parameters += '--headless' }
+    if ($SwitchStress) { $parameters += '--switch-stress' }
     & (Join-Path $outputPath 'aicli.exe') @parameters
     if ($LASTEXITCODE) { throw "Terminal context menu test failed: $LASTEXITCODE" }
 } finally {

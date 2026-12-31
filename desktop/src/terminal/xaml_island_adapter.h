@@ -8,6 +8,10 @@
 
 #include <windows.h>
 
+#ifdef AICLI_TERMINAL_TESTING
+namespace winrt::Microsoft::Terminal::Control { struct TermControl; }
+#endif
+
 namespace aicli::terminal {
 
 // Owns the XAML Island and one native Windows Terminal TermControl per
@@ -34,8 +38,12 @@ public:
                HWND status,
                std::function<void(std::wstring_view)> output_observer = {},
                std::function<void(std::uint32_t, std::uint32_t)> resize_observer = {},
-               std::function<void(std::wstring_view)> input_observer = {});
+               std::function<void(std::wstring_view)> input_observer = {},
+               bool direct_process = false,
+               std::wstring startup_script = {});
     bool HasSession(std::wstring_view project_id) const;
+    bool StartOutput(const std::wstring& id, const std::wstring& title, HWND owner);
+    void SyncOutputLog(std::wstring_view id, std::wstring_view log, std::wstring_view generation);
     bool Activate(std::wstring_view project_id, bool focus = true);
     void Stop(std::wstring_view project_id);
     void StopAll();
@@ -59,6 +67,10 @@ public:
     void UpdateNativeScrollbarHover();
     void CollapseNativeScrollbar();
     const std::wstring& LastError() const;
+
+#ifdef AICLI_TERMINAL_TESTING
+    winrt::Microsoft::Terminal::Control::TermControl SessionControlForTesting(std::wstring_view project) const;
+#endif
 
     // Opaque implementation type used by the XAML island subclass callback.
     // It is public only to keep the Win32 callback out of the public API while

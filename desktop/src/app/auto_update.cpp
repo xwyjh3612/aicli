@@ -332,6 +332,10 @@ LRESULT CALLBACK TimerProc(HWND window, UINT message, WPARAM w, LPARAM l) {
 
 void Start(HWND window, InstallCallbacks callbacks) {
     Stop();
+#ifdef AICLI_STANDALONE_TEST_BUILD
+    (void)window; (void)callbacks;
+    return;
+#endif
     main_window = window;
     install_callbacks = std::move(callbacks);
     WNDCLASSW type{};
@@ -360,6 +364,10 @@ void Stop() {
 }
 
 void CheckForUpdates() {
+#ifdef AICLI_STANDALONE_TEST_BUILD
+    SetStatus(CheckState::UpToDate, L"独立测试版不安装正式版更新");
+    return;
+#endif
     if (TransferActive() || manual_check) return;
     if (automatic_check) automatic_check->cancelled = true;
     SetStatus(CheckState::Checking, L"正在检查更新，请稍候…");
@@ -374,6 +382,9 @@ bool HasAvailableUpdate() { return available_release.has_value(); }
 bool IsInstalling() { return check_status.state == CheckState::Installing; }
 
 void DownloadAvailableUpdate(HWND) {
+#ifdef AICLI_STANDALONE_TEST_BUILD
+    return;
+#endif
     if (download_job || manual_check || IsInstalling() || !available_release) return;
     if (automatic_check) automatic_check->cancelled = true;
     if (!verified_installer.empty()) {

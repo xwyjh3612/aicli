@@ -40,6 +40,12 @@ For a new Codex directory without a previous session, use `codex --no-alt-screen
 
 Built-in commands use Codex's `--yolo` or Claude's `--dangerously-skip-permissions`, which skip the CLI's operation confirmations. Remove those flags in the project or project-type settings if you want confirmations.
 
+## Manage project services
+
+Select a project and use its title bar controls to choose a run configuration, start **▶**, stop **■**, or restart **↻** a service. Open **≡** to edit configurations and read logs. Each project can save multiple commands, working directories, and environment variables, with an optional local HTTP/HTTPS readiness URL.
+
+Services run independently of AI sessions and keep running when you switch projects or stop a session. New Codex / Claude sessions load the `aicli_services` tools so the AI can use the same configurations, query status, and read logs. Repeated starts reuse an existing service. Closing AiCli stops the services it manages.
+
 ## Connect your phone
 
 1. Keep the PC on with AiCli running, and connect both devices to the same trusted local network.

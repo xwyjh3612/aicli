@@ -113,7 +113,7 @@ bool FooterStatusController::HandleTimer(UINT_PTR timer_id) {
     return true;
 }
 
-void FooterStatusController::Layout(const RECT& client, int footer_height) {
+void FooterStatusController::Layout(const RECT& client, int footer_height, int git_right_limit) {
     footer_height_ = std::max(1, footer_height);
     const UINT dpi = owner_ && IsWindow(owner_) ? GetDpiForWindow(owner_) : 96;
     const auto scale = [dpi](int value) { return MulDiv(value, dpi, 96); };
@@ -124,7 +124,7 @@ void FooterStatusController::Layout(const RECT& client, int footer_height) {
     const int git_left = scale(14);
     const int git_right = std::max(
         git_left, std::min(telemetry_left_ - scale(12),
-                           git_left + scale(300)));
+                           git_right_limit > 0 ? git_right_limit : git_left + scale(300)));
     const RECT next{git_left, footer_top, git_right, client.bottom};
     if (!EqualRect(&git_bounds_, &next)) {
         git_bounds_ = next;

@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <mutex>
 
 namespace {
 namespace fs = std::filesystem;
@@ -324,6 +325,88 @@ void Run(const fs::path& base, const fs::path& cleanup_script) {
 int wmain(int argc, wchar_t** argv) {
     fs::path base;
     try {
+        if(argc==2&&std::wstring_view(argv[1])==L"--script-only"){
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            base=fs::temp_directory_path()/(L"aicli-script-tests-"+std::to_wstring(GetCurrentProcessId()));
+            const auto directory=base/L"中文 project's folder";
+            fs::create_directories(directory);
+            for(int mode=0;mode<2;++mode){
+                if(mode)aicli::app::ActivateWindowsPowerShellFallback();
+                fs::remove(directory/L"cwd.marker");
+                const auto script=directory/L"startup script.ps1";
+                // BOM is required for non-ASCII paths in Windows PowerShell 5.1.
+                const auto location=PowerShellLiteral(directory);
+                const std::wstring body=L"$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\r\n"
+                    L"Set-Location -LiteralPath "+location+L"\r\n"
+                    L"[Console]::WriteLine(('AICLI_'+'SCRIPT_OK'))\r\n"
+                    L"[IO.File]::WriteAllText((Join-Path (Get-Location).Path 'cwd.marker'),'ok')\r\n"
+                    L"[Console]::WriteLine(('AICLI_'+'CWD_OK'))\r\n";
+                const int size=WideCharToMultiByte(CP_UTF8,0,body.data(),static_cast<int>(body.size()),nullptr,0,nullptr,nullptr);
+                std::string utf8(size,'\0');WideCharToMultiByte(CP_UTF8,0,body.data(),static_cast<int>(body.size()),utf8.data(),size,nullptr,nullptr);
+                {std::ofstream file(script,std::ios::binary);file<<"\xEF\xBB\xBF"<<utf8;Require(static_cast<bool>(file),"write startup fixture");}
+                std::mutex mutex;std::wstring output;
+                auto bridge=winrt::make_self<aicli::terminal::ConPtyConnectionBridge>(directory.wstring(),
+                    L"SHOULD_NOT_BE_SENT_TO_TERMINAL",
+                    [&](std::wstring_view value){std::scoped_lock lock(mutex);output+=value;},
+                    std::function<void(uint32_t,uint32_t)>{},std::function<void(std::wstring_view)>{},false,false,script.wstring());
+                auto await=[&](std::wstring_view marker){const auto deadline=GetTickCount64()+15000;while(GetTickCount64()<deadline){
+                    {std::scoped_lock lock(mutex);if(output.find(marker)!=std::wstring::npos)return;}Sleep(20);}
+                    {std::scoped_lock lock(mutex);std::wcerr<<L"Script output (mode "<<mode<<L"): "<<output<<std::endl;}
+                    throw std::runtime_error("script output marker not received");};
+                bridge->Start();Require(bridge->State()==winrt::Microsoft::Terminal::TerminalConnection::ConnectionState::Connected,"script ConPTY launch");
+                await(L"AICLI_SCRIPT_OK");await(L"AICLI_CWD_OK");
+                Require(fs::exists(directory/L"cwd.marker"),"script used wrong working directory");
+                const std::wstring input=L"[Console]::WriteLine(('AICLI_'+'INPUT_OK'))\r";
+                bridge->WriteInput(winrt::array_view<const char16_t>{reinterpret_cast<const char16_t*>(input.data()),static_cast<uint32_t>(input.size())});
+                await(L"AICLI_INPUT_OK");bridge->Close();
+                Require(!fs::exists(script),"closed session retained startup script");
+                Require(output.find(L"OutputEncoding")==std::wstring::npos&&output.find(L"Set-Location")==std::wstring::npos&&
+                    output.find(L"SHOULD_NOT_BE_SENT")==std::wstring::npos&&output.find(L"ParserError")==std::wstring::npos,"startup script commands echoed or failed");
+            }
+            std::error_code cleanupError;
+            for(int attempt=0;attempt<50;++attempt){fs::remove_all(base,cleanupError);if(!cleanupError)break;Sleep(20);}
+            Require(!cleanupError,"script fixture cleanup failed");
+            std::cout<<"PowerShell 7 and 5.1 startup scripts: no command echo, Unicode/apostrophe cwd, subsequent input and cleanup passed\n";return 0;
+        }
+        if(argc==2&&std::wstring_view(argv[1])==L"--output-only"){
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            std::wstring emitted;
+            auto bridge=winrt::make_self<aicli::terminal::ConPtyConnectionBridge>(L"",L"",
+                [&](std::wstring_view value){emitted+=value;},
+                std::function<void(uint32_t,uint32_t)>{},std::function<void(std::wstring_view)>{},false,true);
+            bridge->SyncOutputLog(L"first\n",L"run1");bridge->Start();
+            Require(emitted.find(L"first\r\n")!=std::wstring::npos,"initial pending service output lost");
+            emitted.clear();bridge->SyncOutputLog(L"first\n\x1b[31mred\x1b[0m\n",L"run1");
+            Require(emitted==L"\x1b[31mred\x1b[0m\r\n","service output not appended with VT colors");
+            emitted.clear();bridge->SyncOutputLog(L"first\n\x1b[31mred\x1b[0m\n",L"run1");
+            Require(emitted.empty(),"unchanged poll repainted service");
+            bridge->SyncOutputLog(L"\x1b[31mred\x1b[0m\nnext\n",L"run1");
+            Require(emitted==L"next\r\n","bounded log tail duplicated or reset terminal");
+            emitted.clear();bridge->SyncOutputLog(L"restarted\n",L"run2");
+            Require(emitted.starts_with(L"\x1b[0m\x1b[2J\x1b[3J\x1b[H")&&emitted.ends_with(L"restarted\r\n"),"restart mixed old and new logs");
+            bridge->Close();emitted.clear();bridge->SyncOutputLog(L"late",L"run2");
+            Require(emitted.empty(),"closed output viewer received logs");
+            std::cout<<"Service VT log append, pending initialization, unchanged polling, bounded tail and restart passed\n";return 0;
+        }
+        if(argc==2&&std::wstring_view(argv[1])==L"--direct-only"){
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            std::mutex mutex;std::wstring output;
+
+            const auto directory=fs::temp_directory_path();
+            auto bridge=winrt::make_self<aicli::terminal::ConPtyConnectionBridge>(directory.wstring(),
+                aicli::app::PowerShellRuntimeInfo().CommandLine(),
+                [&](std::wstring_view value){std::scoped_lock lock(mutex);output+=value;},
+                std::function<void(uint32_t,uint32_t)>{},std::function<void(std::wstring_view)>{},true);
+            bridge->Start();Require(bridge->State()==winrt::Microsoft::Terminal::TerminalConnection::ConnectionState::Connected,"direct PowerShell launch");
+            const std::wstring input=L"Write-Output AICLI_DIRECT_PS_OK\r(Get-Location).Path\r";
+            bridge->WriteInput(winrt::array_view<const char16_t>{reinterpret_cast<const char16_t*>(input.data()),static_cast<uint32_t>(input.size())});
+            const auto deadline=GetTickCount64()+10000;
+            while(GetTickCount64()<deadline){bool done;{std::scoped_lock lock(mutex);done=output.find(L"AICLI_DIRECT_PS_OK")!=std::wstring::npos&&output.find(directory.wstring().substr(0,directory.wstring().size()-1))!=std::wstring::npos;}if(done)break;Sleep(20);}
+            bridge->Close();
+            Require(output.find(L"AICLI_DIRECT_PS_OK")!=std::wstring::npos,"direct PowerShell does not accept input");
+            Require(output.find(L"OutputEncoding")==std::wstring::npos&&output.find(L"Set-Location")==std::wstring::npos&&output.find(L"ParserError")==std::wstring::npos,"direct PowerShell received PowerShell startup commands");
+            std::cout<<"Direct PowerShell accepts input in its working directory without injected startup commands\n";return 0;
+        }
         if (argc >= 3 && std::wstring(argv[1]).starts_with(L"--")) return Helper(argc, argv);
         Require(argc == 2, "Pass close-running-terminals.ps1 path");
         winrt::init_apartment(winrt::apartment_type::multi_threaded);

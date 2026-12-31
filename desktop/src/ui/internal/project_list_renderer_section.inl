@@ -122,7 +122,7 @@ void DrawModernButtonContent(const DRAWITEMSTRUCT* item){
     const bool title_button=parentWindow==g_hwnd&&
         (item->CtlID==ID_MINIMIZE||item->CtlID==ID_MAXIMIZE||item->CtlID==ID_CLOSE);
     const bool header_action_button=parentWindow==g_hwnd&&onMainTitleBar&&
-        (item->CtlID==ID_GROUP_DEFAULT||item->CtlID==ID_GROUP_ADD||
+        (item->CtlID==ID_GROUP_DEFAULT||
          item->CtlID==ID_BIND_PHONE||item->CtlID==ID_DEVICES||
          item->CtlID==ID_SETTINGS);
     if(title_button){
@@ -202,12 +202,6 @@ void DrawModernButtonContent(const DRAWITEMSTRUCT* item){
         }else if(item->CtlID==ID_BIND_PHONE){icon=L"\xE717";}
         else if(item->CtlID==ID_DEVICES){icon=L"\xE772";}
         else if(item->CtlID==ID_SETTINGS){icon=L"\xE713";}
-
-        if(item->CtlID==ID_GROUP_ADD){
-            SelectObject(item->hDC,g_font_header_icon);
-            DrawTextW(item->hDC,icon,-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-            return;
-        }
 
         if(item->CtlID==ID_GROUP_DEFAULT){
             const int leftPadding=ScaleUi(10);

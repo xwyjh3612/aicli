@@ -40,6 +40,9 @@
 #include "core/text_utils.h"
 #include "terminal/conpty_connection_bridge.h"
 #ifndef AICLI_QT_UI_BUILD
+#include "app/diagnostics.h"
+#include <restrictederrorinfo.h>
+#include <roerrorapi.h>
 #include "terminal/native_file_drop.h"
 #include "terminal/hyperlink_launcher.h"
 #include "terminal/codex_composer_state.h"
@@ -161,6 +164,19 @@ struct HostXamlApplication :
         HostXamlApplication,
         winrt::Windows::UI::Xaml::Markup::IXamlMetadataProvider> {
     HostXamlApplication() {
+#ifndef AICLI_QT_UI_BUILD
+        UnhandledException([](const auto&, const winrt::Windows::UI::Xaml::UnhandledExceptionEventArgs& args) noexcept {
+            // Preserve the originating context before calling event getters.
+            // Leave Handled unchanged so XAML/WER retains its normal behavior.
+            winrt::com_ptr<IRestrictedErrorInfo> original;
+            (void)GetRestrictedErrorInfo(original.put());
+            HRESULT error = E_FAIL;
+            winrt::hstring message;
+            try { error = args.Exception().value; message = args.Message(); } catch (...) {}
+            if (original) (void)SetRestrictedErrorInfo(original.get());
+            aicli::diagnostics::RecordXamlException(error, {message.c_str(), message.size()});
+        });
+#endif
         auto terminal_activation = LocalActivationFactory<winrt::Windows::Foundation::IActivationFactory>(
             L"Microsoft.Terminal.Control.dll",
             L"Microsoft.Terminal.Control.XamlMetaDataProvider");
@@ -236,6 +252,9 @@ public:
 
     void Shutdown() noexcept {
         if (shutting_down_) return;
+#ifndef AICLI_QT_UI_BUILD
+        aicli::diagnostics::Breadcrumb(L"island.shutdown", active_project_id_, sessions_.size());
+#endif
         shutting_down_ = true;
 #ifndef AICLI_QT_UI_BUILD
         file_drop_.Detach();
@@ -276,6 +295,9 @@ public:
     }
 
     bool Attach(HWND parent, RECT rc) {
+#ifndef AICLI_QT_UI_BUILD
+        aicli::diagnostics::Breadcrumb(L"island.attach.begin");
+#endif
         std::wstring stage = L"prepare";
         try {
             parent_ = parent;
@@ -318,6 +340,9 @@ public:
             Resize(rc);
             ShowWindow(hwnd_,SW_HIDE);
             last_error_.clear();
+#ifndef AICLI_QT_UI_BUILD
+            aicli::diagnostics::Breadcrumb(L"island.attach.end");
+#endif
             return true;
         } catch (const winrt::hresult_error& error) {
             wchar_t code[16]{};
@@ -339,7 +364,8 @@ public:
                const std::wstring& cwd, const std::wstring& title, HWND owner, HWND status,
                std::function<void(std::wstring_view)> output_observer = {},
                std::function<void(std::uint32_t, std::uint32_t)> resize_observer = {},
-               std::function<void(std::wstring_view)> input_observer = {}) {
+               std::function<void(std::wstring_view)> input_observer = {},
+               bool direct_process = false, bool output_only = false, std::wstring startup_script = {}) {
         if (project_id.empty()) {
             last_error_ = L"project id is empty";
             return false;
@@ -359,7 +385,7 @@ public:
                 L"Microsoft.Terminal.Settings.Model.TerminalSettings");
             auto default_settings = settings_activation.ActivateInstance<Settings::Model::TerminalSettings>();
             const std::wstring command_line =
-                aicli::app::PowerShellRuntimeInfo().CommandLine();
+                direct_process ? command : aicli::app::PowerShellRuntimeInfo().CommandLine();
             set_stage(L"configure TerminalSettings");
             default_settings.Commandline(command_line);
             default_settings.StartingDirectory(cwd);
@@ -412,7 +438,7 @@ public:
             session->conpty_connection =
                 winrt::make_self<aicli::terminal::ConPtyConnectionBridge>(
                     cwd, command, std::move(output_observer),
-                    std::move(resize_observer), std::move(connection_input_observer));
+                    std::move(resize_observer), std::move(connection_input_observer), direct_process, output_only, std::move(startup_script));
             session->input_observer = std::move(input_observer);
             session->conpty_connection->SetLightTheme(light_theme_);
             session->connection = session->conpty_connection.as<
@@ -460,7 +486,11 @@ public:
             session->control.AllowDrop(false);
             session->control.HorizontalAlignment(winrt::Windows::UI::Xaml::HorizontalAlignment::Stretch);
             session->control.VerticalAlignment(winrt::Windows::UI::Xaml::VerticalAlignment::Stretch);
+#ifndef AICLI_QT_UI_BUILD
+            SetSessionPresentation(session->control, false);
+#else
             session->control.Visibility(winrt::Windows::UI::Xaml::Visibility::Collapsed);
+#endif
             grid_.Children().Append(session->control);
             ConfigureSafeFileDrop();
             sessions_.emplace(project_id, std::move(session));
@@ -489,6 +519,10 @@ public:
             return false;
         }
     }
+    void SyncOutputLog(std::wstring_view id, std::wstring_view log, std::wstring_view generation) {
+        if (auto* session = FindSession(id); session && session->conpty_connection)
+            session->conpty_connection->SyncOutputLog(log, generation);
+    }
     bool HasSession(std::wstring_view project_id) const {
         return sessions_.find(std::wstring(project_id)) != sessions_.end();
     }
@@ -497,19 +531,35 @@ public:
         if (!next) return false;
         const std::wstring next_id{project_id};
         const bool changed = active_project_id_ != next_id;
+#ifndef AICLI_QT_UI_BUILD
+        bool transfer_terminal_focus = false;
+        if (changed && source_) {
+            try { transfer_terminal_focus = source_.HasFocus(); } catch (...) {}
+        }
+#endif
         if (changed) {
 #ifndef AICLI_QT_UI_BUILD
+            aicli::diagnostics::Breadcrumb(L"project.deactivate", active_project_id_);
+            aicli::diagnostics::Breadcrumb(L"project.activate.begin", next_id, focus, visible_);
             pending_file_drops_.clear();
 #endif
             if (auto* current = ActiveSession()) {
                 try {
                     if (visible_) current->control.WindowVisibilityChanged(false);
+#ifndef AICLI_QT_UI_BUILD
+                    SetSessionPresentation(current->control, false);
+#else
                     current->control.Visibility(winrt::Windows::UI::Xaml::Visibility::Collapsed);
+#endif
                 } catch (...) {}
             }
             active_project_id_ = next_id;
             try {
+#ifndef AICLI_QT_UI_BUILD
+                SetSessionPresentation(next->control, true);
+#else
                 next->control.Visibility(winrt::Windows::UI::Xaml::Visibility::Visible);
+#endif
                 if (visible_) next->control.WindowVisibilityChanged(true);
                 const auto dirty = theme_dirty_sessions_.find(next_id);
                 if (visible_ && dirty != theme_dirty_sessions_.end()) {
@@ -531,7 +581,11 @@ public:
             }
         }
         try {
-            if (focus) {
+            if (focus
+#ifndef AICLI_QT_UI_BUILD
+                || transfer_terminal_focus
+#endif
+            ) {
                 next->control.Focus(winrt::Windows::UI::Xaml::FocusState::Programmatic);
             }
             if (focus || changed) {
@@ -544,6 +598,9 @@ public:
         // ConPTY rendered as an empty black surface.  Re-assert the island's
         // child z-order after every activation without stealing focus.
         RaiseIsland();
+#ifndef AICLI_QT_UI_BUILD
+        if (changed) aicli::diagnostics::Breadcrumb(L"project.activate.end", next_id);
+#endif
         return true;
     }
     void Stop(std::wstring_view project_id) {
@@ -685,6 +742,9 @@ public:
         const UINT dpi = GetDpiForWindow(parent_);
         if (has_resize_rect_ && EqualRect(&last_resize_rect_, &rc) &&
             last_resize_dpi_ == dpi) return;
+#ifndef AICLI_QT_UI_BUILD
+        aicli::diagnostics::Breadcrumb(L"layout.resize.begin", active_project_id_, width, height);
+#endif
         try {
             SetWindowPos(hwnd_, nullptr, rc.left, rc.top, width, height,
                          SWP_NOZORDER | SWP_NOACTIVATE);
@@ -696,7 +756,9 @@ public:
                     if (!session->control) continue;
                     session->control.Width(width / scale);
                     session->control.Height(height / scale);
+#ifdef AICLI_QT_UI_BUILD
                     session->control.UpdateLayout();
+#endif
                 }
                 grid_.UpdateLayout();
                 EnsureNativeScrollbar();
@@ -704,13 +766,25 @@ public:
             last_resize_rect_ = rc;
             last_resize_dpi_ = dpi;
             has_resize_rect_ = true;
+#ifndef AICLI_QT_UI_BUILD
+            aicli::diagnostics::Breadcrumb(L"layout.resize.end", active_project_id_, dpi, sessions_.size());
+#endif
         } catch (...) {
+#ifndef AICLI_QT_UI_BUILD
+            aicli::diagnostics::Breadcrumb(L"layout.resize.failed", active_project_id_);
+#endif
             OutputDebugStringW(L"AI CLI TermControl: ignored invalid resize during window transition\n");
         }
     }
     HWND Window() const { return hwnd_; }
     bool Active() const { return ActiveSession() != nullptr; }
     bool Active(std::wstring_view project_id) const { return HasSession(project_id); }
+#ifdef AICLI_TERMINAL_TESTING
+    winrt::Microsoft::Terminal::Control::TermControl SessionControlForTesting(std::wstring_view project) const {
+        const auto* session = FindSession(project);
+        return session ? session->control : nullptr;
+    }
+#endif
     bool IsOverNativeScrollbar(LPARAM screen_coordinates) noexcept {
         auto* session = ActiveSession();
         if (!session || !session->control || !hwnd_) return false;
@@ -777,6 +851,9 @@ public:
     bool SubmitInput(std::wstring_view project_id, const std::wstring& value) {
         auto* session = FindSession(project_id);
         if (!session || !session->control || value.empty()) return false;
+#ifndef AICLI_QT_UI_BUILD
+        aicli::diagnostics::Breadcrumb(L"terminal.submit.begin", project_id, value.size());
+#endif
         try {
             auto filtered = FilterRemotePasteText(value);
             if (filtered.empty()) return false;
@@ -816,8 +893,14 @@ public:
             }
             (void)session->control.RawWriteKeyEvent(
                 VK_RETURN, scan_code, modifiers, false);
+#ifndef AICLI_QT_UI_BUILD
+            aicli::diagnostics::Breadcrumb(L"terminal.submit.end", project_id, handled);
+#endif
             return handled;
         } catch (...) {
+#ifndef AICLI_QT_UI_BUILD
+            aicli::diagnostics::Breadcrumb(L"terminal.submit.failed", project_id);
+#endif
             return false;
         }
     }
@@ -1352,6 +1435,19 @@ private:
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 
+#ifndef AICLI_QT_UI_BUILD
+    static void SetSessionPresentation(const winrt::Microsoft::Terminal::Control::TermControl& control, bool selected) {
+        // Keep every live terminal attached and measured. Collapsing a control
+        // queues SizeChanged against zero-size/unavailable automation elements
+        // and can fail-fast asynchronously after Activate has already returned.
+        // Disable hidden controls so focus cannot enter their child elements.
+        control.Opacity(selected ? 1.0 : 0.0);
+        control.IsHitTestVisible(selected);
+        control.IsTabStop(selected);
+        control.IsEnabled(selected);
+    }
+#endif
+
     struct TerminalSession {
 #ifndef AICLI_QT_UI_BUILD
         bool initialized{};
@@ -1819,13 +1915,21 @@ bool XamlIslandAdapter::Start(const std::wstring& project_id,
                               HWND status,
                               std::function<void(std::wstring_view)> output_observer,
                               std::function<void(std::uint32_t, std::uint32_t)> resize_observer,
-                              std::function<void(std::wstring_view)> input_observer) {
+                              std::function<void(std::wstring_view)> input_observer,
+                              bool direct_process, std::wstring startup_script) {
     return impl_ && impl_->Start(project_id, command, cwd, title, owner, status,
                                  std::move(output_observer),
                                  std::move(resize_observer),
-                                 std::move(input_observer));
+                                 std::move(input_observer), direct_process, false, std::move(startup_script));
 }
 
+bool XamlIslandAdapter::StartOutput(const std::wstring& id, const std::wstring& title, HWND owner) {
+    return impl_ && impl_->Start(id, L"", L"", title, owner, nullptr, {}, {}, {}, false, true);
+}
+void XamlIslandAdapter::SyncOutputLog(std::wstring_view id, std::wstring_view log, std::wstring_view generation) {
+    if (!impl_) return;
+    impl_->SyncOutputLog(id, log, generation);
+}
 bool XamlIslandAdapter::HasSession(std::wstring_view project_id) const {
     return impl_ && impl_->HasSession(project_id);
 }
@@ -1873,6 +1977,12 @@ bool XamlIslandAdapter::Active() const {
 bool XamlIslandAdapter::Active(std::wstring_view project_id) const {
     return impl_ && impl_->Active(project_id);
 }
+
+#ifdef AICLI_TERMINAL_TESTING
+winrt::Microsoft::Terminal::Control::TermControl XamlIslandAdapter::SessionControlForTesting(std::wstring_view project) const {
+    return impl_ ? impl_->SessionControlForTesting(project) : nullptr;
+}
+#endif
 
 std::wstring XamlIslandAdapter::ReadEntireBuffer(
     std::wstring_view project_id) const {

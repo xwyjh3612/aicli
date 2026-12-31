@@ -26,7 +26,7 @@ public:
 
     void Attach(HWND owner);
     void Detach();
-    void Layout(const RECT& client, int footer_height);
+    void Layout(const RECT& client, int footer_height, int git_right_limit = 0);
 
     const RECT& git_bounds() const noexcept { return git_bounds_; }
     const RECT& phone_bounds() const noexcept { return phone_bounds_; }
