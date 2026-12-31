@@ -1,4 +1,5 @@
 #include "terminal/terminal_working_detector.h"
+#include "terminal/codex_refresh_watchdog.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -398,6 +399,27 @@ bool TestCodexInlineScrollbackCommand() {
 
 int main() {
     bool ok = true;
+    {
+        aicli::terminal::CodexRefreshWatchdog refresh;
+        const std::wstring active=L"\x1b[?1004h\x1b]7501;state=working:app=codex\x1b\\";
+        for(const auto c:active) refresh.ObserveOutput(std::wstring_view(&c,1),100);
+        ok &= Check(!refresh.TakeRefresh(1100),"unfocused Codex receives no refresh");
+        refresh.ObserveInput(L"\x1b[");refresh.ObserveInput(L"I");
+        ok &= Check(!refresh.TakeRefresh(499)&&refresh.TakeRefresh(1100),"stalled working Codex refreshes before the next second");
+        ok &= Check(!refresh.TakeRefresh(1499),"refresh rate is bounded");
+        refresh.ObserveOutput(L"native animation frame",2000);
+        ok &= Check(!refresh.TakeRefresh(2100),"native animation needs no extra redraw");
+        refresh.ObserveInput(L"\x1b[O");
+        ok &= Check(!refresh.TakeRefresh(4000),"lost focus suppresses refresh");
+        refresh.ObserveInput(L"\x1b[I");
+        ok &= Check(refresh.TakeRefresh(4000),"focus return resumes stalled timer");
+        refresh.ObserveOutput(L"\x1b]7501;state=done:app=codex\x07",4100);
+        ok &= Check(!refresh.TakeRefresh(6000),"completed task stops refresh");
+        refresh.ObserveOutput(L"\x1b]7501;state=working:app=codex-other\x07",6100);
+        ok &= Check(!refresh.TakeRefresh(8000),"other applications cannot start Codex refresh");
+        refresh.ObserveOutput(active,8100);refresh.ObserveOutput(L"\x1b[?1004l",8200);
+        ok &= Check(!refresh.TakeRefresh(10000),"leaving Codex raw mode stops refresh");
+    }
     ok &= TestProtocolSelection();
     ok &= TestCodexInlineScrollbackCommand();
     ok &= TestClaudeOldAndNewTitles();

@@ -726,11 +726,13 @@ void TestSessionSwitching(HWND owner) {
 
 int wmain(int argc, wchar_t** argv) {
     bool interactive=false,codex=false;
+    int refresh_port{};
     for(int index=1;index<argc;++index){
         interactive |= std::wstring_view(argv[index])==L"--interactive";
         codex |= std::wstring_view(argv[index])==L"--codex";
         headless_input |= std::wstring_view(argv[index])==L"--headless";
         switch_stress |= std::wstring_view(argv[index])==L"--switch-stress";
+        if(std::wstring_view(argv[index])==L"--codex-refresh"&&index+1<argc) refresh_port=std::stoi(argv[++index]);
     }
     wchar_t executable[32768]{};
     GetModuleFileNameW(nullptr, executable, 32768);
@@ -743,7 +745,8 @@ int wmain(int argc, wchar_t** argv) {
             CLSCTX_INPROC_SERVER, IID_PPV_ARGS(activation.put()));
         DWORD pid{};
         const std::wstring arguments=(interactive?L"--interactive ":L"")+
-            std::wstring(codex?L"--codex ":L"")+std::wstring(headless_input?L"--headless ":L"")+std::wstring(switch_stress?L"--switch-stress":L"");
+            std::wstring(codex?L"--codex ":L"")+std::wstring(headless_input?L"--headless ":L"")+std::wstring(switch_stress?L"--switch-stress ":L"")+
+            (refresh_port?L"--codex-refresh "+std::to_wstring(refresh_port):L"");
         if (SUCCEEDED(result)) result = activation->ActivateApplication(
             L"AiCli.Desktop.MenuProbe_jw3zr00rmb0ym!App", arguments.c_str(),
             AO_NOERRORUI, &pid);
@@ -798,17 +801,59 @@ int wmain(int argc, wchar_t** argv) {
         if (!island.Attach(owner, client)) throw std::runtime_error(
             "attach isolated terminal island: " + aicli::text::Utf8Text(island.LastError()));
         std::cout << "Attached isolated XAML island\n";
-        if (!interactive) TestXamlDiagnostics(owner, directory);
+        if (!interactive && !refresh_port) TestXamlDiagnostics(owner, directory);
         std::unique_ptr<VisibleFixture> visible;
-        if (!interactive && !headless_input) {
+        if (!interactive && !headless_input && !refresh_port) {
             visible = std::make_unique<VisibleFixture>(owner);
             visible->Show();
         } else if (headless_input) {
             island.SetVisible(true);
         }
         const auto fixture_path=directory/(L"codex-fixture-"+std::to_wstring(GetCurrentProcessId()));
-        if(codex)std::filesystem::create_directories(fixture_path);
-        const auto cwd = codex?fixture_path.wstring():std::filesystem::temp_directory_path().wstring();
+        if(codex||refresh_port)std::filesystem::create_directories(fixture_path);
+        const auto cwd = codex||refresh_port?fixture_path.wstring():std::filesystem::temp_directory_path().wstring();
+        if(refresh_port){
+            island.SetVisible(true);
+            const auto script=fixture_path/L"refresh.ps1";
+            std::ofstream file(script);file<<"codex --yolo --no-alt-screen -c tui.animations=false -c model_provider='aicli_refresh_probe' -c model='gpt-5.4' -c "
+                "'model_providers.aicli_refresh_probe={name=''Probe'',base_url=''http://127.0.0.1:"<<refresh_port<<
+                "/v1'',wire_api=''responses'',requires_openai_auth=false}' "
+                "'Reply OK without tools.'\n";file.close();
+            unsigned input_events{};
+            Require(island.Start(L"refresh",L"codex",cwd,L"Codex timer",owner,nullptr,{}, {},
+                [&](std::wstring_view){++input_events;},false,script.wstring()),"start real Codex timer test");
+            Until([&]{return island.ReadEntireBuffer().find(L"Working (")!=std::wstring::npos;},"Codex working status missing",20000);
+            Require(island.WriteInput(L"\x1b[I"),"initial terminal focus report");
+            Require(island.WriteInput(L"draft-preserved"),"enter draft while Codex works");
+            const auto expected_events=input_events;
+            std::vector<int> seconds;std::vector<ULONGLONG> times;
+            Until([&]{
+                const auto buffer=island.ReadEntireBuffer();
+                const auto start=buffer.find(L"Working (");
+                if(start!=std::wstring::npos){
+                    const auto number=start+9;const auto end=buffer.find(L's',number);
+                    if(end!=std::wstring::npos&&end-number<3){
+                        const auto value=std::stoi(buffer.substr(number,end-number));
+                        if(seconds.empty()||seconds.back()!=value){seconds.push_back(value);times.push_back(GetTickCount64());}
+                    }
+                }
+                return buffer.find(L"Worked for")!=std::wstring::npos;
+            },"Codex timer probe did not complete",25000);
+            std::cout<<"Observed elapsed seconds:";for(size_t i=0;i<seconds.size();++i)std::cout<<' '<<seconds[i]<<'@'<<(times[i]-times.front());std::cout<<'\n';
+            Require(seconds.size()>=8,"real TermControl missed elapsed-second redraws");
+            for(size_t i=1;i<seconds.size();++i){
+                Require(seconds[i]==seconds[i-1]+1,"Codex elapsed timer skipped seconds");
+                Require(times[i]-times[i-1]<1500,"Codex elapsed timer stalled");
+            }
+            Require(island.ReadEntireBuffer().find(L"draft-preserved")!=std::wstring::npos,"refresh changed composer draft");
+            Require(input_events==expected_events,"refresh leaked into user-input observer");
+            const auto completed=island.ReadEntireBuffer();const auto deadline=GetTickCount64()+1800;
+            Until([&]{return GetTickCount64()>=deadline;},"idle timer wait",2200);
+            Require(island.ReadEntireBuffer()==completed,"refresh continued after completion");
+            std::cout<<"Real Codex/TermControl elapsed seconds:";for(const auto value:seconds)std::cout<<' '<<value;std::cout<<'\n';
+            std::cout<<"Every second rendered within 1.5s; draft, input observer and completed screen preserved\n";
+            island.Shutdown();if(IsWindow(owner))DestroyWindow(owner);components.Shutdown();return 0;
+        }
         const auto capture=fixture_path/L"captured-draft.txt";
         std::wstring command=L"Write-Output 'AICLI_MENU_LINE_ONE'; Write-Output '复制第二行'";
         if(codex){

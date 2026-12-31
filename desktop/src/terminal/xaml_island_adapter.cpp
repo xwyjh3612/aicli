@@ -438,7 +438,11 @@ public:
             session->conpty_connection =
                 winrt::make_self<aicli::terminal::ConPtyConnectionBridge>(
                     cwd, command, std::move(output_observer),
-                    std::move(resize_observer), std::move(connection_input_observer), direct_process, output_only, std::move(startup_script));
+                    std::move(resize_observer), std::move(connection_input_observer), direct_process, output_only, std::move(startup_script)
+#ifndef AICLI_QT_UI_BUILD
+                    , session->codex_input
+#endif
+                    );
             session->input_observer = std::move(input_observer);
             session->conpty_connection->SetLightTheme(light_theme_);
             session->connection = session->conpty_connection.as<

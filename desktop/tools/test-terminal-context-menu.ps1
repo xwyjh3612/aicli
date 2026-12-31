@@ -3,7 +3,8 @@ param(
     [switch]$Interactive,
     [switch]$Codex,
     [switch]$Headless,
-    [switch]$SwitchStress
+    [switch]$SwitchStress,
+    [int]$CodexRefreshPort = 0
 )
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSEdition -eq 'Core') {
@@ -12,6 +13,7 @@ if ($PSVersionTable.PSEdition -eq 'Core') {
     if ($Codex) { $parameters += '-Codex' }
     if ($Headless) { $parameters += '-Headless' }
     if ($SwitchStress) { $parameters += '-SwitchStress' }
+    if ($CodexRefreshPort) { $parameters += @('-CodexRefreshPort', $CodexRefreshPort) }
     & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @parameters
     exit $LASTEXITCODE
 }
@@ -39,6 +41,7 @@ try {
     if ($Codex) { $parameters += '--codex' }
     if ($Headless) { $parameters += '--headless' }
     if ($SwitchStress) { $parameters += '--switch-stress' }
+    if ($CodexRefreshPort) { $parameters += @('--codex-refresh', $CodexRefreshPort) }
     & (Join-Path $outputPath 'aicli.exe') @parameters
     if ($LASTEXITCODE) { throw "Terminal context menu test failed: $LASTEXITCODE" }
 } finally {

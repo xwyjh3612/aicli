@@ -16,6 +16,7 @@
 
 #ifndef AICLI_QT_UI_BUILD
 #include "terminal/session_process_job.h"
+#include "terminal/codex_refresh_watchdog.h"
 #endif
 
 namespace aicli::terminal {
@@ -32,7 +33,8 @@ struct ConPtyConnectionBridge :
         std::function<void(std::wstring_view)> input_observer = {},
         bool direct_process = false,
         bool output_only = false,
-        std::wstring startup_script = {});
+        std::wstring startup_script = {},
+        bool codex_refresh = false);
     ~ConPtyConnectionBridge();
 
     void Initialize(const winrt::Windows::Foundation::Collections::ValueSet& settings);
@@ -64,7 +66,7 @@ private:
     void ReadLoop();
     void EmitOutput(std::wstring_view output) noexcept;
     void WriteInputInternal(winrt::array_view<const char16_t> data,
-                            bool observe_input);
+                            bool observe_input, bool codex_refresh = false);
     std::wstring TransformDisplayOutput(std::wstring_view output);
     void SetState(winrt::Microsoft::Terminal::TerminalConnection::ConnectionState state) noexcept;
     std::wstring BuildStartupInput() const;
@@ -94,6 +96,8 @@ private:
     HANDLE process_{};
 #ifndef AICLI_QT_UI_BUILD
     SessionProcessJob process_job_;
+    bool codex_refresh_{};
+    CodexRefreshWatchdog codex_refresh_watchdog_;
 #endif
     std::thread reader_;
     std::mutex lifecycle_mutex_;

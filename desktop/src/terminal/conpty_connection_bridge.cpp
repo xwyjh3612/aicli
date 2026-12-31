@@ -330,7 +330,7 @@ ConPtyConnectionBridge::ConPtyConnectionBridge(
     std::function<void(std::wstring_view)> output_observer,
     std::function<void(std::uint32_t, std::uint32_t)> resize_observer,
     std::function<void(std::wstring_view)> input_observer,
-    bool direct_process, bool output_only, std::wstring startup_script) :
+    bool direct_process, bool output_only, std::wstring startup_script, bool codex_refresh) :
     working_directory_(std::move(working_directory)),
     startup_command_(std::move(startup_command)),
     output_observer_(std::move(output_observer)),
@@ -341,6 +341,11 @@ ConPtyConnectionBridge::ConPtyConnectionBridge(
     shell_is_powershell7_ = runtime.IsPowerShell7();
     direct_process_=direct_process;
     output_only_=output_only;
+#ifndef AICLI_QT_UI_BUILD
+    codex_refresh_ = codex_refresh && !direct_process && !output_only;
+#else
+    (void)codex_refresh;
+#endif
     startup_script_=std::move(startup_script);
     if(!startup_script_.empty()){shell_command_line_+=L" -ExecutionPolicy Bypass -File \""+startup_script_+L"\"";}
     if(direct_process_){shell_command_line_=startup_command_;shell_is_powershell7_=false;}
@@ -562,7 +567,7 @@ void ConPtyConnectionBridge::WriteInput(winrt::array_view<const char16_t> data) 
 
 void ConPtyConnectionBridge::WriteInputInternal(
     winrt::array_view<const char16_t> data,
-    bool observe_input) {
+    bool observe_input, bool codex_refresh) {
     if (data.empty() || output_only_) return;
     if (observe_input && input_observer_) {
         try {
@@ -575,6 +580,13 @@ void ConPtyConnectionBridge::WriteInputInternal(
         reinterpret_cast<const wchar_t*>(data.data()), data.size()});
     std::scoped_lock lock(input_mutex_);
     if (!pipe_ || closing_) return;
+#ifndef AICLI_QT_UI_BUILD
+    if (codex_refresh && (!codex_refresh_ || !codex_refresh_watchdog_.TakeRefresh(GetTickCount64()))) return;
+    if (codex_refresh_ && observe_input) codex_refresh_watchdog_.ObserveInput(std::wstring_view{
+        reinterpret_cast<const wchar_t*>(data.data()), data.size()});
+#else
+    (void)codex_refresh;
+#endif
     UniqueHandle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     if (!event) return;
     size_t offset = 0;
@@ -694,9 +706,28 @@ void ConPtyConnectionBridge::ReadLoop() {
         ResetEvent(event.get());
         DWORD read = 0;
         if (!ReadFile(pipe_, buffer, sizeof(buffer), &read, &overlapped)) {
-            if (GetLastError() != ERROR_IO_PENDING ||
-                WaitForSingleObject(event.get(), INFINITE) != WAIT_OBJECT_0 ||
+            if (GetLastError() != ERROR_IO_PENDING) break;
+            DWORD wait = WAIT_TIMEOUT;
+            const DWORD interval =
+#ifndef AICLI_QT_UI_BUILD
+                codex_refresh_ ? 100 : INFINITE;
+#else
+                INFINITE;
+#endif
+            while (!closing_ && (wait = WaitForSingleObject(event.get(), interval)) == WAIT_TIMEOUT) {
+#ifndef AICLI_QT_UI_BUILD
+                if (codex_refresh_) {
+                    const char16_t focus[] = u"\x1b[I";
+                    // Not user input: keep history and working-state observers untouched.
+                    WriteInputInternal({focus, 3}, false, true);
+                }
+#endif
+            }
+            if (closing_ || wait != WAIT_OBJECT_0 ||
                 !GetOverlappedResult(pipe_, &overlapped, &read, FALSE)) {
+                // Keep OVERLAPPED storage alive until cancellation completes.
+                CancelIoEx(pipe_, &overlapped);
+                GetOverlappedResult(pipe_, &overlapped, &read, TRUE);
                 break;
             }
         }
@@ -818,6 +849,9 @@ void ConPtyConnectionBridge::SyncOutputLog(std::wstring_view log, std::wstring_v
 
 void ConPtyConnectionBridge::EmitOutput(std::wstring_view output) noexcept {
     try {
+#ifndef AICLI_QT_UI_BUILD
+        if (codex_refresh_) codex_refresh_watchdog_.ObserveOutput(output, GetTickCount64());
+#endif
         const auto display_output = TransformDisplayOutput(output);
         if (!display_output.empty()) output_handlers_(winrt::hstring{display_output});
     } catch (...) {
