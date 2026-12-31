@@ -183,6 +183,32 @@ int wmain(int argc, wchar_t **argv) {
   try {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     aicli::ui::GdiplusRuntime drawing;
+    if(argc==2&&std::wstring_view(argv[1])==L"--history-only"){
+      std::filesystem::create_directories(root);
+      const std::wstring saved=LR"(codex --yolo --no-alt-screen -c ('projects={' + (ConvertTo-Json -InputObject (Get-Location).Path -Compress) + '={trust_level="trusted"}}') resume --last)";
+      for(int mode=0;mode<2;++mode){
+        if(mode)aicli::app::ActivateWindowsPowerShellFallback();
+        const auto scripts=root/(mode?L"ps5":L"ps7");
+        std::filesystem::create_directories(scripts);
+        {std::ofstream file(scripts/L"ai-terminal-history.txt");file<<"Write-Output MANUAL_HISTORY\n";}
+        const auto report=root/(mode?L"history5.json":L"history7.json");
+        const auto command=L"[IO.File]::WriteAllText('"+report.wstring()+L"', (ConvertTo-Json -InputObject @([IO.File]::ReadAllLines((Get-PSReadLineOption).HistorySavePath)) -Compress)); exit 0";
+        const auto script=aicli::services::PrepareAiStartupScript(command,root,scripts,saved);
+        const auto wrapper=root/L"wrapper.ps1";
+        {std::ofstream file(wrapper,std::ios::binary);file<<"\xEF\xBB\xBF"<<aicli::text::Utf8Text(L"Import-Module PSReadLine\r\nSet-PSReadLineOption -HistorySavePath '"+(root/L"old-console-history.txt").wstring()+L"'\r\n. '"+script.wstring()+L"'\r\n");}
+        auto shell=L"\""+aicli::app::PowerShellRuntimeInfo().executable.wstring()+L"\" -NoLogo -NoProfile -ExecutionPolicy Bypass -File \""+wrapper.wstring()+L"\"";
+        STARTUPINFOW si{sizeof(si)};PROCESS_INFORMATION pi{};
+        Require(CreateProcessW(nullptr,shell.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,root.c_str(),&si,&pi),"launch history fixture");
+        CloseHandle(pi.hThread);const auto result=WaitForSingleObject(pi.hProcess,15000);DWORD code{};GetExitCodeProcess(pi.hProcess,&code);
+        if(result!=WAIT_OBJECT_0)TerminateProcess(pi.hProcess,1);CloseHandle(pi.hProcess);
+        Require(result==WAIT_OBJECT_0&&code==0&&std::filesystem::exists(report),"history fixture failed");
+        std::ifstream file(report);std::string body((std::istreambuf_iterator<char>(file)),{});
+        const auto history=Json::parse(body);
+        Require(history.is_array()&&history.size()==2&&history[0]=="Write-Output MANUAL_HISTORY"&&history[1]==aicli::text::Utf8Text(saved),"history included internal setup, lost manual input or changed saved command");
+      }
+      std::error_code ignored;std::filesystem::remove_all(root,ignored);
+      std::cout<<"PowerShell 7/5.1 history excludes legacy setup and preserves exact configured Codex command\n";return 0;
+    }
     if(argc==2&&std::wstring_view(argv[1])==L"--startup-script-only"){
       const auto directory=root/L"中文 project's folder";
       const auto scripts=root/L"private scripts";
@@ -195,7 +221,7 @@ int wmain(int argc, wchar_t **argv) {
       Require(bytes.starts_with("\xEF\xBB\xBF"),"script missing UTF-8 BOM");
       const auto body=aicli::text::WideText(bytes.substr(3));
       Require(body.ends_with(aicli::services::WithCodexTools(original,L"fixture-project",helper)+L"\r\n"),"startup changed user command or arguments");
-      Require(body.find(L"project''s folder")!=std::wstring::npos,"cwd apostrophe not escaped");
+      Require(body.find(L"Set-Location")==std::wstring::npos&&body.find(L"OutputEncoding")==std::wstring::npos,"startup contains unnecessary setup commands");
       Require(aicli::services::PrepareCodexStartupScript(L"echo codex",L"fixture-project",helper,directory,scripts).empty(),"non-Codex got script");
       for(const auto custom:{L"codex --no-alt-screen",L"& 'C:\\tools\\launch-codex.ps1' resume --last",L"claude --continue"}){
         const auto startup=aicli::services::PrepareAiStartupScript(custom,directory,scripts);

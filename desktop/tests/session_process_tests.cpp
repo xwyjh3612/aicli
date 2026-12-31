@@ -336,8 +336,9 @@ int wmain(int argc, wchar_t** argv) {
                 const auto script=directory/L"startup script.ps1";
                 // BOM is required for non-ASCII paths in Windows PowerShell 5.1.
                 const auto location=PowerShellLiteral(directory);
-                const std::wstring body=L"$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\r\n"
-                    L"Set-Location -LiteralPath "+location+L"\r\n"
+                const std::wstring body=L"Import-Module PSReadLine\r\n"
+                    L"Set-PSReadLineOption -HistorySavePath "+PowerShellLiteral(directory/L"history.txt")+L"\r\n"
+                    L"[IO.File]::WriteAllText("+PowerShellLiteral(directory/L"history.txt")+L", \"[Console]::WriteLine(('AICLI_'+'HISTORY_OK'))\"+[char]10)\r\n"
                     L"[Console]::WriteLine(('AICLI_'+'SCRIPT_OK'))\r\n"
                     L"[IO.File]::WriteAllText((Join-Path (Get-Location).Path 'cwd.marker'),'ok')\r\n"
                     L"[Console]::WriteLine(('AICLI_'+'CWD_OK'))\r\n";
@@ -356,6 +357,9 @@ int wmain(int argc, wchar_t** argv) {
                 bridge->Start();Require(bridge->State()==winrt::Microsoft::Terminal::TerminalConnection::ConnectionState::Connected,"script ConPTY launch");
                 await(L"AICLI_SCRIPT_OK");await(L"AICLI_CWD_OK");
                 Require(fs::exists(directory/L"cwd.marker"),"script used wrong working directory");
+                const std::wstring up=L"\x1b[A\r";
+                bridge->WriteInput(winrt::array_view<const char16_t>{reinterpret_cast<const char16_t*>(up.data()),static_cast<uint32_t>(up.size())});
+                await(L"AICLI_HISTORY_OK");
                 const std::wstring input=L"[Console]::WriteLine(('AICLI_'+'INPUT_OK'))\r";
                 bridge->WriteInput(winrt::array_view<const char16_t>{reinterpret_cast<const char16_t*>(input.data()),static_cast<uint32_t>(input.size())});
                 await(L"AICLI_INPUT_OK");bridge->Close();

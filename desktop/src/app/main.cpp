@@ -1091,9 +1091,9 @@ void DeleteProject(){
 bool StartCommandSession(const std::wstring& cmd,const std::wstring& cwd,const std::wstring& title,const std::wstring& sessionAgent,const std::wstring& project_id){
     std::filesystem::path startupScript;
     try{
-        const auto launchCommand=g_service_tools&&sessionAgent==L"Codex"
-            ?aicli::services::WithCodexTools(cmd,project_id,ServiceToolsPath()):cmd;
-        startupScript=aicli::services::PrepareAiStartupScript(launchCommand,cwd);
+        const auto launchCommand=g_service_tools
+            ?aicli::services::WithAiTools(cmd,sessionAgent,project_id,ServiceToolsPath()):cmd;
+        startupScript=aicli::services::PrepareAiStartupScript(launchCommand,cwd,{},cmd);
     }catch(const std::exception& error){
         MessageBoxW(g_hwnd,WideText(error.what()).c_str(),L"无法准备 AI 终端",MB_OK|MB_ICONERROR);
         return false;
@@ -1168,7 +1168,6 @@ void StartSession(bool restart=false,bool record_usage=true){
     }
     const std::wstring sessionAgent=project.type;
     std::wstring cmd=aicli::terminal::EnsureCodexInlineScrollback(sessionAgent,project.command.empty()?aicli::project_configuration::DefaultCommand(g_project_types,sessionAgent):project.command);
-    if(g_service_tools&&sessionAgent!=L"Codex")cmd=aicli::services::WithAiTools(std::move(cmd),sessionAgent,project.id,ServiceToolsPath());
     if(StartCommandSession(cmd,project.folder,project.name,sessionAgent,project.id)){
         project.status=L"running";
         g_store.UpdateProjectStatus(project.id,L"running");
@@ -1682,7 +1681,6 @@ LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
                 auto& project=g_projects[index];
                 auto cmd=aicli::terminal::EnsureCodexInlineScrollback(project.type,
                     project.command.empty()?aicli::project_configuration::DefaultCommand(g_project_types,project.type):project.command);
-                if(g_service_tools&&project.type!=L"Codex")cmd=aicli::services::WithAiTools(std::move(cmd),project.type,project.id,ServiceToolsPath());
                 if(StartCommandSession(cmd,project.folder,project.name,project.type,project.id)){
                     project.status=L"running";
                     g_store.UpdateProjectStatus(project.id,project.status);

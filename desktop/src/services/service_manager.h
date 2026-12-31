@@ -29,7 +29,8 @@ std::wstring WithCodexTools(std::wstring command, std::wstring_view project,
 std::filesystem::path
 PrepareAiStartupScript(const std::wstring &command,
                        const std::filesystem::path &directory,
-                       const std::filesystem::path &script_root = {});
+                       const std::filesystem::path &script_root = {},
+                       const std::wstring &history_command = {});
 std::filesystem::path PrepareCodexStartupScript(
     const std::wstring &command, std::wstring_view project,
     const std::filesystem::path &helper, const std::filesystem::path &directory,

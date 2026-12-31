@@ -956,12 +956,13 @@ std::filesystem::path PrepareCodexStartupScript(
   if (injected == command &&
       command.find(L"[AiCli project services]") == std::wstring::npos)
     return {};
-  return PrepareAiStartupScript(injected, directory, script_root);
+  return PrepareAiStartupScript(injected, directory, script_root, command);
 }
 std::filesystem::path
 PrepareAiStartupScript(const std::wstring &command,
                        const std::filesystem::path &directory,
-                       const std::filesystem::path &script_root) {
+                       const std::filesystem::path &script_root,
+                       const std::wstring &history_command) {
   const auto root = script_root.empty()
                         ? std::filesystem::path(DefaultDataDirectory()) /
                               L"runtime" / L"codex"
@@ -988,12 +989,30 @@ PrepareAiStartupScript(const std::wstring &command,
     }
     return L"'" + value + L"'";
   };
-  auto body = std::wstring(
-      L"$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($"
-      L"false);[Console]::InputEncoding=[Text.UTF8Encoding]::new($false)\r\n");
-  if (!directory.empty())
-    body +=
-        L"Set-Location -LiteralPath " + literal(directory.wstring()) + L"\r\n";
+  const auto history = root / L"ai-terminal-history.txt";
+  (void)
+      directory; // CreateProcess already sets the project's working directory.
+  // A separate PSReadLine file prevents legacy injected commands from the
+  // user's console history entering AiCli. Keep normal shell input and seed
+  // only the command saved in project settings, before adding MCP arguments.
+  auto saved = history_command.empty() ? command : history_command;
+  std::wstring historyEntry;
+  for (size_t i = 0; i < saved.size(); ++i) {
+    if (saved[i] == L'\r' && i + 1 < saved.size() && saved[i + 1] == L'\n')
+      continue;
+    if (saved[i] == L'\n' || saved[i] == L'\r')
+      historyEntry += L"`\n";
+    else
+      historyEntry += saved[i];
+  }
+  historyEntry += L"\n";
+  auto body = std::wstring(L"if (Get-Module -ListAvailable PSReadLine) {\r\n"
+                           L"  Import-Module PSReadLine\r\n"
+                           L"  [IO.File]::AppendAllText(") +
+              literal(history.wstring()) + L", " + literal(historyEntry) +
+              L", [Text.UTF8Encoding]::new($false))\r\n"
+              L"  Set-PSReadLineOption -HistorySavePath " +
+              literal(history.wstring()) + L"\r\n}\r\n";
   body += command + L"\r\n";
   std::ofstream file(script, std::ios::binary);
   file << "\xEF\xBB\xBF" << text::Utf8Text(body);
