@@ -8,6 +8,7 @@
 #include "ui/service_state_icon.h"
 #include "services/service_startup.h"
 #include "services/codex_service_policy.h"
+#include "services/codex_shell_integration.h"
 #include "terminal/session_process_job.h"
 #include <fstream>
 #include <future>
@@ -183,6 +184,66 @@ int wmain(int argc, wchar_t **argv) {
   try {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     aicli::ui::GdiplusRuntime drawing;
+    if(argc==2&&std::wstring_view(argv[1])==L"--codex-shell-only"){
+      std::filesystem::create_directories(root);
+      auto literal=[](std::wstring value){size_t i{};while((i=value.find(L'\'',i))!=std::wstring::npos){value.insert(i,L"'");i+=2;}return L"'"+value+L"'";};
+      wchar_t executable[32768]{};GetModuleFileNameW(nullptr,executable,32768);
+      const auto helper=std::filesystem::path(executable).parent_path()/L"aicli-service-tools.exe";
+      for(int mode=0;mode<2;++mode){
+        if(mode)aicli::app::ActivateWindowsPowerShellFallback();
+        const auto directory=root/(mode?L"shell5":L"shell7");std::filesystem::create_directories(directory);
+        const auto config_home=directory/L"codex-home";std::filesystem::create_directories(config_home);
+        {std::ofstream file(config_home/L"config.toml");file<<"[mcp_servers.global_other]\ncommand='cmd.exe'\nargs=['/c','echo']\n";}
+        {std::ofstream file(config_home/L"fixture.config.toml");file<<"model='gpt-5.4'\n";}
+        const auto result=directory/L"result.json";
+        std::wstring command=L"$env:CODEX_HOME="+literal(config_home.wstring())+L"; $reports=@(); ";
+        const std::wstring calls[]={
+          L"codex mcp list --json",
+          L"codex -c 'mcp_servers.other={command=''cmd.exe'',args=[''/c'',''echo'']}' mcp list --json",
+          L"codex mcp list --json --config='mcp_servers={whole={command=''cmd.exe'',args=[]}}'",
+          L"codex mcp list --json -c 'mcp_servers={aicli_services={command=''custom.exe'',args=[]},other={command=''cmd.exe'',args=[]}}'",
+          L"codex mcp list --json -c 'mcp_servers.aicli_services.enabled=false' -c 'mcp_servers.aicli_services.command=''custom.exe'''",
+          L"codex --profile fixture --cd "+literal(directory.wstring())+L" mcp list --json",
+          LR"(codex -c ('projects={' + (ConvertTo-Json -InputObject (Get-Location).Path -Compress) + '={trust_level="trusted"}}') mcp list --json)",
+          L"codex mcp list --json --"
+        };
+        for(const auto &call:calls)command+=L"$data="+call+L"; if($LASTEXITCODE -ne 0){throw 'wrapper call failed'}; $reports+=($data -join [Environment]::NewLine); ";
+        command+=L"[IO.File]::WriteAllText("+literal(result.wstring())+L",(ConvertTo-Json -InputObject $reports -Depth 30),[Text.UTF8Encoding]::new($false)); exit 0";
+        const auto script=aicli::services::PrepareAiStartupScript(command,directory,directory,L"codex resume --last",aicli::services::CodexShellBootstrap(L"fixture-project",helper));
+        const auto log=directory/L"shell.log";
+        SECURITY_ATTRIBUTES inherit{sizeof(inherit),nullptr,TRUE};
+        HANDLE output=CreateFileW(log.c_str(),GENERIC_WRITE,FILE_SHARE_READ,&inherit,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+        HANDLE input=CreateFileW(L"NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,&inherit,OPEN_EXISTING,0,nullptr);
+        STARTUPINFOW si{sizeof(si)};si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=si.hStdError=output;si.hStdInput=input;PROCESS_INFORMATION pi{};
+        auto shell=L"\""+aicli::app::PowerShellRuntimeInfo().executable.wstring()+L"\" -NoLogo -NoProfile -ExecutionPolicy Bypass -File \""+script.wstring()+L"\"";
+        Require(CreateProcessW(nullptr,shell.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,directory.c_str(),&si,&pi),"launch isolated Codex wrapper");
+        CloseHandle(pi.hThread);CloseHandle(output);CloseHandle(input);const auto wait=WaitForSingleObject(pi.hProcess,40000);DWORD code{};GetExitCodeProcess(pi.hProcess,&code);
+        if(wait!=WAIT_OBJECT_0)TerminateProcess(pi.hProcess,1);CloseHandle(pi.hProcess);
+        if(wait!=WAIT_OBJECT_0||code!=0||!std::filesystem::exists(result)){std::ifstream file(log);std::cerr<<file.rdbuf();throw std::runtime_error("Codex shell integration failed");}
+        std::ifstream file(result);const auto reports=Json::parse(file);Require(reports.size()==8,"missing wrapper reports");
+        auto server=[&](size_t index,std::string_view name)->Json{for(const auto &s:Json::parse(reports[index].get<std::string>()))if(s.value("name",std::string{})==name)return s;return Json::object();};
+        for(size_t i=0;i<3;++i){const auto s=server(i,"aicli_services");Require(!s.empty(),"missing AiCli MCP");auto path=std::filesystem::path(aicli::text::WideText(s["transport"]["command"].get<std::string>()));if(!std::filesystem::equivalent(path,helper)){std::wcerr<<L"Actual helper: "<<path<<L" expected: "<<helper<<std::endl;}Require(std::filesystem::equivalent(path,helper),"wrong AiCli MCP helper");Require(s["transport"]["args"]==Json::array({"--mcp","--project","fixture-project"}),"wrong MCP project");}
+        Require(!server(0,"global_other").empty()&&!server(1,"other").empty()&&!server(2,"whole").empty(),"existing MCP lost");
+        Require(server(3,"aicli_services")["transport"]["command"]=="custom.exe"&&!server(3,"other").empty(),"same-name whole table overwritten");
+        Require(server(4,"aicli_services")["enabled"]==false&&server(4,"aicli_services")["transport"]["command"]=="custom.exe","disabled custom MCP overwritten");
+        Require(!server(5,"aicli_services").empty(),"profile/working-directory options broke MCP discovery");
+        Require(!server(6,"aicli_services").empty()&&!server(7,"aicli_services").empty(),"saved trust command or delimiter broke MCP");
+        // A fresh PowerShell using the same Codex home receives no wrapper.
+        const auto outside=directory/L"outside.json";
+        const auto outsideCommand=L"$env:CODEX_HOME="+literal(config_home.wstring())+L"; $data=codex mcp list --json; [IO.File]::WriteAllText("+literal(outside.wstring())+L",($data -join [Environment]::NewLine)); exit $LASTEXITCODE";
+        const auto outsideScripts=directory/L"outside-scripts";
+        const auto outsideScript=aicli::services::PrepareAiStartupScript(outsideCommand,directory,outsideScripts);
+        auto outsideShell=L"\""+aicli::app::PowerShellRuntimeInfo().executable.wstring()+L"\" -NoLogo -NoProfile -ExecutionPolicy Bypass -File \""+outsideScript.wstring()+L"\"";
+        STARTUPINFOW outsideSi{sizeof(outsideSi)};PROCESS_INFORMATION outsidePi{};
+        Require(CreateProcessW(nullptr,outsideShell.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,directory.c_str(),&outsideSi,&outsidePi),"launch external shell isolation test");
+        CloseHandle(outsidePi.hThread);const auto outsideWait=WaitForSingleObject(outsidePi.hProcess,15000);DWORD outsideCode{};GetExitCodeProcess(outsidePi.hProcess,&outsideCode);
+        if(outsideWait!=WAIT_OBJECT_0)TerminateProcess(outsidePi.hProcess,1);CloseHandle(outsidePi.hProcess);
+        Require(outsideWait==WAIT_OBJECT_0&&outsideCode==0,"external shell failed");
+        std::ifstream outsideFile(outside);const auto outsideServers=Json::parse(outsideFile);for(const auto &s:outsideServers)Require(s.value("name",std::string{})!="aicli_services","wrapper leaked into external shell/config");
+        std::ifstream history(directory/L"ai-terminal-history.txt");std::string entry((std::istreambuf_iterator<char>(history)),{});Require(entry=="codex resume --last\n","wrapper polluted command history");
+      }
+      std::cout<<"Real Codex, PowerShell 7/5.1: global, leaf, whole-table, same-name, disabled MCP and original history passed\n";return 0;
+    }
     if(argc==2&&std::wstring_view(argv[1])==L"--history-only"){
       std::filesystem::create_directories(root);
       const std::wstring saved=LR"(codex --yolo --no-alt-screen -c ('projects={' + (ConvertTo-Json -InputObject (Get-Location).Path -Compress) + '={trust_level="trusted"}}') resume --last)";

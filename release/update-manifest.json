@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
   "windows": {
-    "version": "1.0.0.28",
-    "url": "https://github.com/xwyjh3612/aicli/releases/download/v1.2.20/AI-CLI-Setup-1.0.0.28-x64.exe",
-    "sha256": "a75bfe35460bc28789c6f346ae006fcfa722240545b4aecc09a80dba93f67690",
-    "size": 8948119
+    "version": "1.0.0.29",
+    "url": "https://github.com/xwyjh3612/aicli/releases/download/v1.2.21/AI-CLI-Setup-1.0.0.29-x64.exe",
+    "sha256": "bdff24a4278a1b4ca28f5643ca9dd749ddf44b1c7bd5c9da7e05d3ee53f2aade",
+    "size": 8954177
   },
   "android": {
     "version": "1.2.1",
-    "url": "https://github.com/xwyjh3612/aicli/releases/download/v1.2.20/AI-CLI-Android-1.2.1-release.apk",
+    "url": "https://github.com/xwyjh3612/aicli/releases/download/v1.2.21/AI-CLI-Android-1.2.1-release.apk",
     "sha256": "823beef81fd4308a51d5def8e8327af49a3b087b01e5487272db84e87508e6c8",
     "size": 5625752,
     "versionCode": 4

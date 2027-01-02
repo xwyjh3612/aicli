@@ -30,7 +30,8 @@ std::filesystem::path
 PrepareAiStartupScript(const std::wstring &command,
                        const std::filesystem::path &directory,
                        const std::filesystem::path &script_root = {},
-                       const std::wstring &history_command = {});
+                       const std::wstring &history_command = {},
+                       const std::wstring &shell_bootstrap = {});
 std::filesystem::path PrepareCodexStartupScript(
     const std::wstring &command, std::wstring_view project,
     const std::filesystem::path &helper, const std::filesystem::path &directory,

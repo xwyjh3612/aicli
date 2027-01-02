@@ -966,7 +966,8 @@ std::filesystem::path
 PrepareAiStartupScript(const std::wstring &command,
                        const std::filesystem::path &directory,
                        const std::filesystem::path &script_root,
-                       const std::wstring &history_command) {
+                       const std::wstring &history_command,
+                       const std::wstring &shell_bootstrap) {
   const auto root = script_root.empty()
                         ? std::filesystem::path(DefaultDataDirectory()) /
                               L"runtime" / L"codex"
@@ -1009,7 +1010,7 @@ PrepareAiStartupScript(const std::wstring &command,
     else
       historyEntry += saved[i];
   }
-  historyEntry += L"\n";
+  if (!saved.empty()) historyEntry += L"\n";
   auto body = std::wstring(L"if (Get-Module -ListAvailable PSReadLine) {\r\n"
                            L"  Import-Module PSReadLine\r\n"
                            L"  [IO.File]::AppendAllText(") +
@@ -1017,7 +1018,8 @@ PrepareAiStartupScript(const std::wstring &command,
               L", [Text.UTF8Encoding]::new($false))\r\n"
               L"  Set-PSReadLineOption -HistorySavePath " +
               literal(history.wstring()) + L"\r\n}\r\n";
-  body += command + L"\r\n";
+  body += shell_bootstrap;
+  if (!command.empty()) body += command + L"\r\n";
   std::ofstream file(script, std::ios::binary);
   file << "\xEF\xBB\xBF" << text::Utf8Text(body);
   file.close();

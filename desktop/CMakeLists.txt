@@ -162,6 +162,7 @@ else()
         src/app/auto_update.cpp
         src/app/diagnostics.cpp
         src/services/service_manager.cpp
+        src/services/codex_shell_integration.cpp
         src/services/local_service_tools.cpp
         src/ui/service_toolbar.cpp
         src/ui/service_panel_controls.cpp
@@ -227,13 +228,17 @@ if (NOT AICLI_USE_QT_UI)
         target_compile_definitions(aicli PRIVATE AICLI_STANDALONE_TEST_BUILD=1)
     endif()
     add_executable(aicli_session_process_tests tests/session_process_tests.cpp
-        src/terminal/conpty_connection_bridge.cpp src/app/powershell_runtime.cpp)
+        src/terminal/conpty_connection_bridge.cpp src/app/powershell_runtime.cpp
+        src/services/codex_shell_integration.cpp src/services/service_manager.cpp
+        src/core/text_utils.cpp src/data/data_store.cpp)
     target_include_directories(aicli_session_process_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src" "${AICLI_CONPTY_ROOT}/inc"
         "${AICLI_CPPWINRT_ROOT}/sdkplus" "${AICLI_CPPWINRT_ROOT}/sdk"
         "${AICLI_CPPWINRT_ROOT}" "${AICLI_TERMINAL_WINRT_ROOT}")
     target_compile_definitions(aicli_session_process_tests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(aicli_session_process_tests PRIVATE "${AICLI_NLOHMANN_ROOT}")
     target_link_libraries(aicli_session_process_tests PRIVATE ole32 runtimeobject userenv advapi32
+        winhttp ws2_32 shell32 winsqlite3
         "${AICLI_CONPTY_ROOT}/runtimes/win-x64/lib/uap10.0/conpty.lib")
     add_custom_command(TARGET aicli_session_process_tests POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -447,7 +452,7 @@ if (NOT AICLI_USE_QT_UI)
     endif()
     add_dependencies(aicli aicli-service-tools)
     add_executable(aicli_service_tests tests/service_tests.cpp
-        src/services/service_manager.cpp src/services/local_service_tools.cpp
+        src/services/service_manager.cpp src/services/local_service_tools.cpp src/services/codex_shell_integration.cpp
         src/app/powershell_runtime.cpp src/core/text_utils.cpp src/data/data_store.cpp
         src/ui/service_toolbar.cpp src/ui/service_panel_controls.cpp src/ui/service_output_panel.cpp src/ui/overlay_scrollbar.cpp src/ui/rounded_context_menu.cpp src/ui/drawing_utils.cpp src/ui/theme.cpp)
     target_include_directories(aicli_service_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${AICLI_NLOHMANN_ROOT}")

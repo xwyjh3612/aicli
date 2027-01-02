@@ -24,6 +24,7 @@
 #include <string_view>
 #include <thread>
 #include <optional>
+#include <regex>
 #include <unordered_set>
 #include <winrt/base.h>
 #include <nlohmann/json.hpp>
@@ -44,6 +45,7 @@
 #include "app/project_launcher.h"
 #include "services/service_manager.h"
 #include "services/local_service_tools.h"
+#include "services/codex_shell_integration.h"
 #include "ui/service_toolbar.h"
 #include "app/single_instance.h"
 #include "app/runtime_components.h"
@@ -1091,9 +1093,13 @@ void DeleteProject(){
 bool StartCommandSession(const std::wstring& cmd,const std::wstring& cwd,const std::wstring& title,const std::wstring& sessionAgent,const std::wstring& project_id){
     std::filesystem::path startupScript;
     try{
-        const auto launchCommand=g_service_tools
+        const std::wregex plainCodex(LR"(^\s*(?:&\s*)?codex(?:\s|$))",std::regex_constants::icase);
+        const bool wrappedCodex=g_service_tools&&sessionAgent==L"Codex"&&std::regex_search(cmd,plainCodex);
+        const auto launchCommand=g_service_tools&&!wrappedCodex
             ?aicli::services::WithAiTools(cmd,sessionAgent,project_id,ServiceToolsPath()):cmd;
-        startupScript=aicli::services::PrepareAiStartupScript(launchCommand,cwd,{},cmd);
+        const auto bootstrap=g_service_tools
+            ?aicli::services::CodexShellBootstrap(project_id,ServiceToolsPath()):L"";
+        startupScript=aicli::services::PrepareAiStartupScript(launchCommand,cwd,{},cmd,bootstrap);
     }catch(const std::exception& error){
         MessageBoxW(g_hwnd,WideText(error.what()).c_str(),L"无法准备 AI 终端",MB_OK|MB_ICONERROR);
         return false;
@@ -1441,8 +1447,14 @@ LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
                 if(aicli::update::IsInstalling())return false;
                 const int index=SelectedProjectIndex();if(index<0||index>=(int)g_projects.size())return false;
                 const auto &project=g_projects[index];
-                const auto command=aicli::app::PowerShellRuntimeInfo().CommandLine();
-                if(g_island.Start(WideText(id),command,project.folder,L"本地",h,nullptr,{},{},{},true))return true;
+                std::filesystem::path script;
+                try {
+                    script=aicli::services::PrepareAiStartupScript(L"",project.folder,{},L"",
+                        g_service_tools?aicli::services::CodexShellBootstrap(project.id,ServiceToolsPath()):L"");
+                } catch(const std::exception &error) {
+                    MessageBoxW(h,WideText(error.what()).c_str(),L"无法准备本地终端",MB_OK|MB_ICONWARNING);return false;
+                }
+                if(g_island.Start(WideText(id),L"",project.folder,L"本地",h,nullptr,{},{},{},false,script.wstring()))return true;
                 MessageBoxW(h,g_island.LastError().c_str(),L"无法打开本地终端",MB_OK|MB_ICONWARNING);return false;
             },[](const std::string &id){g_island.Stop(WideText(id));},
             { [h](const std::string &id,const std::wstring &name){

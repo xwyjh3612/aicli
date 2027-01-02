@@ -1,6 +1,9 @@
 #include "terminal/session_process_job.h"
 #include "terminal/conpty_connection_bridge.h"
 #include "app/powershell_runtime.h"
+#include "services/codex_shell_integration.h"
+#include "services/service_manager.h"
+#include "core/text_utils.h"
 
 #include <filesystem>
 #include <fstream>
@@ -325,6 +328,41 @@ void Run(const fs::path& base, const fs::path& cleanup_script) {
 int wmain(int argc, wchar_t** argv) {
     fs::path base;
     try {
+        if(argc==2&&std::wstring_view(argv[1])==L"--codex-shell-only"){
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            base=fs::temp_directory_path()/(L"aicli-shell-"+std::to_wstring(GetCurrentProcessId()));fs::create_directories(base);
+            for(int mode=0;mode<2;++mode){
+                if(mode)aicli::app::ActivateWindowsPowerShellFallback();
+                const auto directory=base/(mode?L"ps5":L"ps7");fs::create_directories(directory);
+                const auto codex_home=directory/L"codex-home";fs::create_directories(codex_home);
+                {std::ofstream file(codex_home/L"config.toml");file<<"";}
+                const auto helper=fs::current_path()/L"desktop/bin/Release/aicli-service-tools.exe";
+                const auto bootstrap=L"$env:CODEX_HOME="+PowerShellLiteral(codex_home)+L"\r\n"+
+                    aicli::services::CodexShellBootstrap(L"fixture-project",helper);
+                const auto script=aicli::services::PrepareAiStartupScript(L"",directory,directory,L"",bootstrap);
+                std::mutex mutex;std::wstring output;
+                auto bridge=winrt::make_self<aicli::terminal::ConPtyConnectionBridge>(directory.wstring(),L"",
+                    [&](std::wstring_view value){std::scoped_lock lock(mutex);output+=value;},
+                    std::function<void(uint32_t,uint32_t)>{},std::function<void(std::wstring_view)>{},false,false,script.wstring(),true);
+                auto wait=[&](std::wstring_view marker){const auto deadline=GetTickCount64()+15000;while(GetTickCount64()<deadline){
+                    {std::scoped_lock lock(mutex);if(output.find(marker)!=std::wstring::npos)return;}Sleep(20);}{std::scoped_lock lock(mutex);std::ofstream file(directory/L"failed-output.txt");file<<aicli::text::Utf8Text(output);}throw std::runtime_error("interactive Codex wrapper timed out");};
+                auto send=[&](const std::wstring &value){bridge->WriteInput({reinterpret_cast<const char16_t*>(value.data()),static_cast<uint32_t>(value.size())});};
+                bridge->Start();wait(L"> ");
+                const std::wstring command=L"codex mcp get aicli_services --json";
+                send(command+L"\r");wait(L"fixture-project");
+                send(L"[Console]::WriteLine(('AICLI_'+'SHELL_CONTINUES'))\r");wait(L"AICLI_SHELL_CONTINUES");
+                send(L"codex --aicli-invalid-option\r");wait(L"unexpected argument");
+                send(L"if ($LASTEXITCODE -ne 0) { [Console]::WriteLine(('AICLI_'+'EXITCODE_OK')) }\r");wait(L"AICLI_EXITCODE_OK");
+                send(L"\x1b[A\r");Sleep(150);
+                send(L"[Console]::WriteLine(('AICLI_'+'HISTORY_FINISHED'))\r");wait(L"AICLI_HISTORY_FINISHED");
+                bridge->Close();
+                Require(!fs::exists(script),"local shell bootstrap file retained after close");
+                Require(output.find(L"function global:codex")==std::wstring::npos&&output.find(L"mcp_servers.aicli_services={")==std::wstring::npos,"internal bootstrap echoed");
+                const auto history=directory/L"ai-terminal-history.txt";std::ifstream file(history);std::string entries((std::istreambuf_iterator<char>(file)),{});
+                Require(entries.find(aicli::text::Utf8Text(command))!=std::string::npos&&entries.find("mcp_servers.aicli_services") == std::string::npos&&entries.find("function global:codex")==std::string::npos,"local terminal history polluted");
+            }
+            std::cout<<"Interactive PowerShell 7/5.1: manual Codex MCP, return to shell, original history, silent setup and cleanup passed\n";return 0;
+        }
         if(argc==2&&std::wstring_view(argv[1])==L"--codex-motion-only"){
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             base=fs::temp_directory_path()/(L"aicli-codex-motion-"+std::to_wstring(GetCurrentProcessId()));fs::create_directories(base);

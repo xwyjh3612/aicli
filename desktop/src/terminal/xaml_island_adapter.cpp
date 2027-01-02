@@ -435,12 +435,15 @@ public:
                 };
             }
 #endif
+#ifndef AICLI_QT_UI_BUILD
+            const bool codex_refresh = session->codex_input || !startup_script.empty();
+#endif
             session->conpty_connection =
                 winrt::make_self<aicli::terminal::ConPtyConnectionBridge>(
                     cwd, command, std::move(output_observer),
                     std::move(resize_observer), std::move(connection_input_observer), direct_process, output_only, std::move(startup_script)
 #ifndef AICLI_QT_UI_BUILD
-                    , session->codex_input
+                    , codex_refresh
 #endif
                     );
             session->input_observer = std::move(input_observer);
